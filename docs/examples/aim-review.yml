@@ -1,0 +1,51 @@
+# Optional example. This file is not in .github/workflows, so the Aim
+# repository does not run it and does not call a model from its own pull requests.
+#
+# Copy it to .github/workflows/aim-review.yml in a repository you want reviewed.
+# The workflow needs:
+#   - secrets.AIM_API_KEY  (the model key; do not commit it)
+#   - the default GITHUB_TOKEN, which is enough to post comments
+#
+# Permissions stay at contents: read and pull-requests: write.
+# The action does not apply suggestions and does not push.
+#
+# Getting the aim binary:
+#   - version: a GitHub release tag. v1.12.0 already ships `aim review --format json`.
+#     Archives are aim-linux-x64.tar.gz, aim-win-x64.zip, aim-osx-arm64.tar.gz,
+#     and aim-osx-x64.tar.gz.
+#   - or aim-path: a binary you built with
+#       dotnet publish Aim/Aim.csproj -c Release -r linux-x64 --self-contained -o publish
+#     and then aim-path: publish/Aim
+#
+# Fork pull requests: origin must contain the base branch. fetch-depth: 0 and
+# the fetch inside the action cover same-repository pull requests. If the base
+# ref is not on origin, the fetch step fails instead of reviewing the wrong range.
+
+name: Aim review
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+
+      # After this action is on the ref you name, you can call it remotely:
+      #   uses: huiyuanai709/Aim/.github/actions/aim-review@main
+      # Until then, copy .github/actions/aim-review into the repository and use:
+      - uses: ./.github/actions/aim-review
+        with:
+          version: v1.12.0
+          api-key: ${{ secrets.AIM_API_KEY }}
+          base-ref: ${{ github.base_ref }}
+          head-sha: ${{ github.event.pull_request.head.sha }}
+          pull-number: ${{ github.event.pull_request.number }}

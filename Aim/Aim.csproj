@@ -13,7 +13,7 @@
         <RepositoryType>git</RepositoryType>
         <RepositoryUrl>https://github.com/huiyuanai709/Aim</RepositoryUrl>
         <PackageLicenseExpression>MIT</PackageLicenseExpression>
-        <Description>AIM: AI commit messages and diff review for Git</Description>
+        <Description>AIM: AI commit messages, diff review, explanations, and repository questions for Git</Description>
         <PackageTags>AI GitCommit git Tools Review</PackageTags>
         <PackageReadmeFile>README.md</PackageReadmeFile>
         <PackageOutputPath>./nupkg</PackageOutputPath>

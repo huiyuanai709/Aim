@@ -16,12 +16,57 @@ public class CommitCommand : Command
             Description = "Generate message for amending the last commit"
         };
 
+        Option<bool> hookOption = new("--hook")
+        {
+            Description = "Write a commit message for the prepare-commit-msg hook and do not run git commit. Requires --message-file. Ignores autocommit. Does not push."
+        };
+
+        Option<string?> messageFileOption = new("--message-file")
+        {
+            Description = "File to write when --hook is set. The prepare-commit-msg hook can pass this path.",
+            HelpName = "file"
+        };
+
         Options.Add(addAllOption);
         Options.Add(amendOption);
+        Options.Add(hookOption);
+        Options.Add(messageFileOption);
 
         SetAction(async (parseResult, cancellationToken) =>
         {
             var addAll = parseResult.GetValue(addAllOption) == true;
+            var isAmend = parseResult.GetValue(amendOption) == true;
+            var hook = parseResult.GetValue(hookOption);
+            var messageFile = parseResult.GetValue(messageFileOption);
+            if (hook || !string.IsNullOrWhiteSpace(messageFile))
+            {
+                if (hook && (addAll || isAmend))
+                {
+                    Console.Error.WriteLine("Error: --hook cannot be combined with --all or --amend.");
+                    return 1;
+                }
+
+                if (!hook || string.IsNullOrWhiteSpace(messageFile))
+                {
+                    Console.Error.WriteLine("Error: --hook and --message-file must be used together.");
+                    return 1;
+                }
+
+                return await CommitHook.PrepareAsync(new CommitHookRequest
+                {
+                    MessageFile = messageFile,
+                    Config = ConfigManager.LoadConfig(),
+                    WorkingDirectory = Environment.CurrentDirectory,
+                    Verbose = parseResult.GetValue<bool>(VerboseOption.Name)
+                }, cancellationToken);
+            }
+
+            if (!CommitHook.AllowsGitCommit(false, Environment.GetEnvironmentVariable(CommitHook.EnvVar)))
+            {
+                Console.Error.WriteLine("Error: Refusing to run git commit while AIM_COMMIT_HOOK=1.");
+                return 1;
+            }
+
             if (addAll)
             {
                 GitExecutor.RunGitCommand("add .");
@@ -39,11 +84,14 @@ public class CommitCommand : Command
                 return 1;
             }
 
-            var isAmend = parseResult.GetValue(amendOption) == true;
             var model = config.Model;
             var autoCommit = config.AutoCommit;
 
-            var (success, diff, error) = GetDiff(isAmend, config.DiffNameOnly);
+            var (success, diff, error, usedNameOnlyFallback) = CommitMessage.LoadForCommit(
+                config,
+                isAmend,
+                workingDirectory: null,
+                Console.Error.WriteLine);
 
             if (!success)
             {
@@ -57,39 +105,11 @@ public class CommitCommand : Command
                 return 1;
             }
 
-            var usedNameOnlyFallback = false;
-            if (!config.DiffNameOnly && config.MaxDiffChars > 0 && diff.Length > config.MaxDiffChars)
-            {
-                Console.Error.WriteLine(
-                    $"Warning: Diff ({diff.Length} chars) exceeds maxdiffchars ({config.MaxDiffChars}). " +
-                    "Falling back to file names only.");
-                (success, diff, error) = GetDiff(isAmend, nameOnly: true);
-                usedNameOnlyFallback = true;
-
-                if (!success)
-                {
-                    Console.Error.WriteLine($"Error running git diff: {error}");
-                    return 1;
-                }
-            }
-
             var diffLabel = usedNameOnlyFallback || config.DiffNameOnly
                 ? "Changed files (name only)"
                 : "Git diff";
 
-            var prompt =
-                $@"You are a helpful assistant that generates concise, semantic commit messages based on Git diff.
-Rules:
-- Keep it under {config.MaxSubjectLength} characters for the subject line.
-- Use imperative mood (e.g., 'Fix bug' not 'Fixed bug').
-- Reference issues if mentioned in diff.
-- Structure: Subject line Body if needed.
-{(usedNameOnlyFallback ? "- Only file names are available; infer the commit scope from paths." : "")}
-
-{diffLabel}:
-{diff}
-
-Generate only the commit message, nothing else.";
+            var prompt = CommitMessage.Build(config.MaxSubjectLength, diffLabel, diff, usedNameOnlyFallback);
 
             var endpoint = config.ApiEndpoint ?? "https://api.openai.com/v1";
             var verbose = parseResult.GetValue<bool>(VerboseOption.Name);
@@ -143,31 +163,5 @@ Generate only the commit message, nothing else.";
 
             return 0;
         });
-    }
-
-    private static (bool success, string output, string error) GetDiff(bool isAmend, bool nameOnly)
-    {
-        var gitArgs = "diff --cached";
-        if (nameOnly)
-            gitArgs += " --name-only";
-
-        var (success, diff, error) = GitExecutor.RunGitCommand(gitArgs);
-
-        if (isAmend)
-        {
-            gitArgs = "show --pretty=format:";
-            if (nameOnly)
-                gitArgs += " --name-only";
-
-            var (amendSuccess, amendOutput, amendError) = GitExecutor.RunGitCommand(gitArgs);
-            diff += amendOutput;
-            if (!amendSuccess)
-            {
-                success = false;
-                error = amendError;
-            }
-        }
-
-        return (success, diff, error);
     }
 }

@@ -1,0 +1,145 @@
+name: Aim review
+description: >-
+  Run aim review --format json on a pull request and post the comments.
+  This action does nothing until a workflow calls it. Copy
+  docs/examples/aim-review.yml into .github/workflows to opt in.
+  It does not apply suggestions and it does not push.
+
+inputs:
+  version:
+    description: >-
+      GitHub release tag to download, such as v1.12.0. v1.12.0 already
+      includes aim review --format json. Ignored when aim-path is set.
+    required: false
+    default: ""
+  aim-path:
+    description: >-
+      Path to an aim binary you already built. When set, no release is downloaded.
+    required: false
+    default: ""
+  api-key:
+    description: Model API key. Pass ${{ secrets.AIM_API_KEY }}. Do not commit the key.
+    required: true
+  api-endpoint:
+    description: OpenAI-compatible API base URL.
+    required: false
+    default: https://api.openai.com/v1
+  model:
+    description: Model stored as aim config model.
+    required: false
+    default: gpt-4o
+  review-model:
+    description: Optional aim config reviewmodel. Empty uses model.
+    required: false
+    default: ""
+  base-ref:
+    description: Base branch name without origin/, usually github.base_ref.
+    required: true
+  head-sha:
+    description: Commit to comment on, usually github.event.pull_request.head.sha.
+    required: true
+  pull-number:
+    description: Pull request number, usually github.event.pull_request.number.
+    required: true
+  token:
+    description: >-
+      Token used to post review comments. The default GITHUB_TOKEN is enough
+      when the workflow grants pull-requests: write.
+    required: false
+    default: ${{ github.token }}
+  agent:
+    description: >-
+      true leaves the review agent on. Any other value passes --no-agent so
+      the runner does not execute skill scripts.
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Install aim
+      shell: bash
+      env:
+        AIM_VERSION: ${{ inputs.version }}
+        AIM_PATH: ${{ inputs.aim-path }}
+      run: |
+        set -euo pipefail
+        dest="${RUNNER_TEMP}/aim-bin"
+        mkdir -p "$dest"
+        if [ -n "${AIM_PATH}" ]; then
+          cp "${AIM_PATH}" "${dest}/aim-bin"
+          chmod +x "${dest}/aim-bin" || true
+          echo "AIM_BIN=${dest}/aim-bin" >> "${GITHUB_ENV}"
+          exit 0
+        fi
+        if [ -z "${AIM_VERSION}" ]; then
+          echo "Set version to a release tag such as v1.12.0, or set aim-path to a binary you built with 'dotnet publish'." >&2
+          exit 1
+        fi
+        case "${RUNNER_OS}-${RUNNER_ARCH}" in
+          Linux-X64) asset=aim-linux-x64.tar.gz ;;
+          Windows-X64) asset=aim-win-x64.zip ;;
+          macOS-ARM64) asset=aim-osx-arm64.tar.gz ;;
+          macOS-X64) asset=aim-osx-x64.tar.gz ;;
+          *)
+            echo "No published aim archive for ${RUNNER_OS}-${RUNNER_ARCH}. Publish one, or pass aim-path." >&2
+            exit 1
+            ;;
+        esac
+        url="https://github.com/huiyuanai709/Aim/releases/download/${AIM_VERSION}/${asset}"
+        archive="${RUNNER_TEMP}/${asset}"
+        curl -fsSL -o "${archive}" "${url}"
+        tar -xf "${archive}" -C "${dest}"
+        if [ -f "${dest}/Aim.exe" ]; then
+          bin="${dest}/Aim.exe"
+        elif [ -f "${dest}/Aim" ]; then
+          chmod +x "${dest}/Aim"
+          bin="${dest}/Aim"
+        else
+          echo "The release archive did not contain Aim." >&2
+          exit 1
+        fi
+        echo "AIM_BIN=${bin}" >> "${GITHUB_ENV}"
+
+    - name: Configure aim
+      shell: bash
+      env:
+        AIM_API_KEY: ${{ inputs.api-key }}
+        AIM_API_ENDPOINT: ${{ inputs.api-endpoint }}
+        AIM_MODEL: ${{ inputs.model }}
+        AIM_REVIEW_MODEL: ${{ inputs.review-model }}
+      run: |
+        set -euo pipefail
+        echo "::add-mask::${AIM_API_KEY}"
+        "${AIM_BIN}" config --set "apikey=${AIM_API_KEY}" "apiendpoint=${AIM_API_ENDPOINT}" "model=${AIM_MODEL}"
+        if [ -n "${AIM_REVIEW_MODEL}" ]; then
+          "${AIM_BIN}" config --set "reviewmodel=${AIM_REVIEW_MODEL}"
+        fi
+
+    - name: Review the pull request
+      shell: bash
+      env:
+        BASE_REF: ${{ inputs.base-ref }}
+        AIM_AGENT: ${{ inputs.agent }}
+      run: |
+        set -euo pipefail
+        git fetch --no-tags origin "${BASE_REF}"
+        args=(review --from "origin/${BASE_REF}" --to HEAD --format json)
+        if [ "${AIM_AGENT}" != "true" ]; then
+          args+=(--no-agent)
+        fi
+        "${AIM_BIN}" "${args[@]}" > "${RUNNER_TEMP}/aim-review.json"
+
+    - name: Post review comments
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.token }}
+        AIM_HEAD_SHA: ${{ inputs.head-sha }}
+        AIM_PULL_NUMBER: ${{ inputs.pull-number }}
+      run: |
+        set -euo pipefail
+        python "${GITHUB_ACTION_PATH}/post_review.py" \
+          "${RUNNER_TEMP}/aim-review.json" \
+          "${GITHUB_REPOSITORY}" \
+          "${AIM_PULL_NUMBER}" \
+          "${AIM_HEAD_SHA}"

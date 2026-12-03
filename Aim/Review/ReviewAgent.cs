@@ -19,7 +19,22 @@ internal sealed class ReviewAgentRequest
     public IReadOnlyList<string> SkillDirectories { get; init; } = [];
     public TimeSpan NetworkTimeout { get; init; } =
         ReviewParallelLimits.CancellationTimeout(ReviewParallelLimits.DefaultTimeoutMinutes);
+
     public ApiExchangeLog? Exchange { get; init; }
+
+    public string? Instructions { get; init; }
+
+    public string AgentName { get; init; } = "aim-review";
+
+    public string? Description { get; init; }
+
+    public Func<string, bool>? IsComplete { get; init; }
+
+    public string? IncompleteContinuation { get; init; }
+
+    public string? EmptyContinuation { get; init; }
+
+    public string ContinuingStatus { get; init; } = " Continuing the review.";
 }
 
 internal static class ReviewAgent
@@ -42,13 +57,15 @@ internal static class ReviewAgent
 
             var options = new ChatClientAgentOptions
             {
-                Name = "aim-review",
-                Description = "Reviews a git diff and can read files, search the repository, report a short status, and load review skills before answering.",
+                Name = string.IsNullOrWhiteSpace(request.AgentName) ? "aim-review" : request.AgentName,
+                Description = request.Description ??
+                    "Reviews a git diff and can read files, search the repository, report a short status, and load review skills before answering.",
                 ChatOptions = new ChatOptions
                 {
                     // Ask the provider to allow more than one tool call in a response. A provider may ignore this.
                     AllowMultipleToolCalls = true,
-                    Instructions = ReviewPrompt.AgentInstructions(request.NameOnly, skills: skills is not null),
+                    Instructions = request.Instructions ??
+                        ReviewPrompt.AgentInstructions(request.NameOnly, skills: skills is not null),
                     Tools = functions
                 },
                 // Copied onto the FunctionInvokingChatClient created below. That client runs every
@@ -144,15 +161,18 @@ internal static class ReviewAgent
             var response = await agent.RunAsync(userPrompt, session, cancellationToken: cancellationToken);
             var emptyRecoveries = 0;
             var jsonRecoveries = 0;
+            var isComplete = request.IsComplete ?? IsReviewJson;
+            var incomplete = request.IncompleteContinuation ?? ReviewPrompt.JsonContinuation;
+            var emptyPrompt = request.EmptyContinuation ?? ReviewPrompt.EmptyContinuation;
             while (true)
             {
                 var text = response.Text ?? "";
-                if (IsReviewJson(text))
+                if (isComplete(text))
                     return text;
 
                 // A blank assistant message and a response with no message are different
                 // failures. Both can be continued on this session. Planning prose is not.
-                if (TryDescribeEmpty(response, out var empty))
+                if (TryDescribeEmpty(response, request.ContinuingStatus, out var empty))
                 {
                     if (emptyRecoveries >= ReviewAgentLimits.MaxEmptyRecoveries)
                         throw new ReviewModelEmptyException(empty.Error);
@@ -160,7 +180,7 @@ internal static class ReviewAgent
                     emptyRecoveries++;
                     WriteEmptyStatus(request.Progress, empty.Status);
                     response = await agent.RunAsync(
-                        ReviewPrompt.EmptyContinuation,
+                        emptyPrompt,
                         session,
                         cancellationToken: cancellationToken);
                     continue;
@@ -169,10 +189,10 @@ internal static class ReviewAgent
                 if (jsonRecoveries >= ReviewAgentLimits.MaxJsonRecoveries)
                     return text;
 
-                // The function loop already stopped. Give the model the same thread so it can call tools and then return JSON.
+                // The function loop already stopped. Give the model the same thread so it can call tools and then finish.
                 jsonRecoveries++;
                 WritePlanningStatus(request.Progress, text);
-                response = await agent.RunAsync(ReviewPrompt.JsonContinuation, session, cancellationToken: cancellationToken);
+                response = await agent.RunAsync(incomplete, session, cancellationToken: cancellationToken);
             }
         }
         finally
@@ -186,7 +206,7 @@ internal static class ReviewAgent
 
     private readonly record struct EmptyTurn(string Error, string Status);
 
-    private static bool TryDescribeEmpty(AgentResponse response, out EmptyTurn empty)
+    private static bool TryDescribeEmpty(AgentResponse response, string continuingStatus, out EmptyTurn empty)
     {
         empty = default;
         var finishReason = response.FinishReason?.ToString();
@@ -200,8 +220,8 @@ internal static class ReviewAgent
                 return false;
         }
 
-        var error = DescribeEmpty(payload, finishReason, continuing: false);
-        var status = DescribeEmpty(payload, finishReason, continuing: true);
+        var error = DescribeEmpty(payload, finishReason, continuing: false, continuingStatus);
+        var status = DescribeEmpty(payload, finishReason, continuing: true, continuingStatus);
         empty = new EmptyTurn(error, status);
         return true;
     }
@@ -238,7 +258,7 @@ internal static class ReviewAgent
         return false;
     }
 
-    private static string DescribeEmpty(bool payload, string? finishReason, bool continuing)
+    private static string DescribeEmpty(bool payload, string? finishReason, bool continuing, string continuingStatus)
     {
         var text = "The model returned an empty response";
         string? note = null;
@@ -254,7 +274,7 @@ internal static class ReviewAgent
 
         text += ".";
         if (continuing)
-            text += " Continuing the review.";
+            text += continuingStatus;
 
         return text;
     }

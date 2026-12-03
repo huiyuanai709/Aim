@@ -4,7 +4,7 @@
 
 AIM is a command-line tool that leverages AI to generate meaningful, semantic commit messages based on your Git changes. Say goodbye to generic "update files" commits and hello to clear, professional commit history.
 
-`aim review` uses the same OpenAI-compatible setup to comment on a diff: staged changes by default, a commit range when you pass refs, or the current branch against the default branch with `--branch`.
+`aim review` uses the same OpenAI-compatible setup to comment on a diff: staged changes by default, a commit range when you pass refs, or the current branch against the default branch with `--branch`. `aim describe` and `aim explain` read that same diff. `aim ask` answers a question about the repository. `aim apply` writes `suggestion_code` from a review into the worktree.
 
 ## ✨ Features
 
@@ -16,6 +16,11 @@ AIM is a command-line tool that leverages AI to generate meaningful, semantic co
 - 📝 **Amend Support**: Generate messages for amending previous commits
 - 🔍 **Diff review**: `aim review` prints line comments for staged changes, a triple-dot range, the current branch against the default branch, or one commit. Large diffs are split into directory groups and reviewed together
 - 🛠️ **Review agent**: `aim review` reads files, searches the repo, and prints a short status before it answers. On by default. `--no-agent` turns it off
+- ✍️ **Describe**: `aim describe` writes a pull request description, changelog entry, or release notes from the same diff `aim review` reads
+- 💬 **Explain**: `aim explain` says what changed and why. It is not a review
+- 🧩 **Apply**: `aim apply` previews `suggestion_code` and writes it after you confirm, or with `--yes`. It does not push
+- ❓ **Ask**: `aim ask` answers a question about the repo with the same file, search, and skill tools as review
+- 🪝 **Commit hook**: `aim hook install` fills an empty commit message. It skips when you already passed one
 - 🔎 **Code search**: `aim search` runs [ngrep](https://github.com/huiyuanai709/ngrep) in-process, including its SIMD scanners and `.ngrep/index`
 - 🎨 **Clean Output**: Beautiful, readable console output
 
@@ -78,7 +83,7 @@ Generate AI-powered commit messages for staged changes.
 **Options:**
 - `-a, --all`: Stage all changes (`git add .`) before generating message
 - `--amend`: Generate message for amending the last commit
-- `-v, --verbose`: Print the raw AI API response on stderr. API keys and authorization headers are redacted. The same flag works on `aim review`, and as `aim --verbose`.
+- `-v, --verbose`: Print the raw AI API response on stderr. API keys and authorization headers are redacted. The flag is recursive, so `aim --verbose`, `aim review -v`, `aim describe -v`, `aim explain -v`, `aim ask -v`, and `aim hook prepare -v` all use it.
 
 **Examples:**
 ```bash
@@ -255,7 +260,122 @@ aim review --branch --concurrency 4 --timeout 10
 
 # Product context and a local rules file
 aim review --background "Payments service. Prefer explicit errors." --rule ./REVIEW.md
+
+# After the review, preview suggestion_code and ask before writing it
+aim review --apply
+
+# Skip the prompt. Still does not commit or push
+aim review --apply --yes
+
+# Also create a local fixup commit. Nothing is pushed
+aim review --apply --yes --commit-suggestions
 ```
+
+`--apply` runs only after the review comments are printed. The patch preview is written to stderr so `--format json` stays a JSON array on stdout. `--yes` skips the confirmation. Without `--yes`, a terminal asks `Apply these suggestions to the worktree? [y/N]`. If standard input is not a terminal, Aim refuses to write unless `--yes` is set. `--commit-suggestions` then creates one local commit, `fixup: apply review suggestions`, and only when the index was clean before the apply. It does not amend, push, or force-push. `--apply` cannot be combined with `--preview`.
+
+Suggestions are applied only when the path stays inside the repository, the file exists, and the cited lines are inside that file. Overlapping hunks, missing files, binary files, and paths such as `../` or `.git` are skipped and reported. Aim does not call the network again to apply the suggestions it just produced.
+
+### `aim describe`
+
+Write one document a person can paste: a pull request description, a changelog entry, or release notes. The diff target is the same as `aim review` (staged changes by default, plus `--branch`, `--from`/`--to`, `--commit`, and `--first-commit`).
+
+This is not a review. The output is prose (markdown when that is the natural shape), not a JSON array of findings. Describe does not use the review agent. A diff that fits in one call is one model call. A diff Aim splits into groups is summarized per group, then rewritten into a single document. The group notes are not printed.
+
+**Options:**
+- `--kind pr|changelog|release`: what to write. The default is `pr`. `changelog` uses Added, Changed, and Fixed only for groups the diff actually contains. `release` leads with what a user should know and mentions a breaking change only when the diff shows one.
+- `--preview`: print the files and groups, then exit. Does not call the model and does not need an API key.
+- `--background`, `--timeout`, `--concurrency`, `--max-tokens-budget`: same ideas as review. `--timeout` defaults to no limit and does not read `reviewtimeoutminutes`. `--concurrency` defaults to `reviewconcurrency`.
+- `-v, --verbose`: print the raw AI API response on stderr, with API keys and authorization headers redacted.
+
+Describe uses `model`, `apikey`, `apiendpoint`, and `maxdiffchars`. It does not use `reviewmodel`.
+
+```bash
+aim describe
+aim describe --kind changelog --branch
+aim describe --kind release --from main --to HEAD
+aim describe --commit --preview
+```
+
+### `aim explain`
+
+Explain what changed and, when the diff or the surrounding code supports it, why. Same targeting flags as `aim describe` and `aim review`. This is not a review: it does not list bugs, security findings, or convention and style nits.
+
+The agent is on by default and may call `file_read`, `code_search`, skills, and `report_progress`, the same tools as `aim review`. `--no-agent` sends the diff without those tools. `--max-rounds` works the same way. A split diff is explained in groups, then rewritten into one explanation. Only that explanation is printed.
+
+**Options:**
+- `--format text|json`: prose (default) or one JSON object, `{"summary","changes":[{"path","what","why"}]}`, for scripts. That object is not the review comment schema.
+- `--agent` / `--no-agent`, `--max-rounds`, `--preview`, `--background`, `--timeout`, `--concurrency`, `--max-tokens-budget`.
+- `-v, --verbose`: print the raw AI API response on stderr, with API keys and authorization headers redacted.
+
+Explain uses `model`, not `reviewmodel`. `--timeout` does not read `reviewtimeoutminutes`.
+
+```bash
+aim explain
+aim explain --commit
+aim explain --branch --no-agent
+aim explain --format json --from main --to HEAD
+```
+
+### `aim apply`
+
+Apply `suggestion_code` from a file produced by `aim review --format json`. This command does not call the model and does not use the network.
+
+```bash
+aim apply review.json          # preview, then ask
+aim apply review.json --yes    # preview, then write
+aim apply review.json --preview
+aim apply --yes --commit -     # JSON on stdin, then a local fixup commit
+```
+
+**Options:**
+- `--yes`: skip the confirmation prompt. Documented as the non-interactive switch. Does not push.
+- `--preview`: print the patch and exit without writing or asking.
+- `--commit`: after a successful write, `git add` only the files that changed and `git commit -m "fixup: apply review suggestions"`. Off by default. Refuses when the index already has staged changes. Does not amend and does not push.
+
+The same placement rules as `aim review --apply` apply: the path must stay inside the repo, the file must exist, and the cited lines must be inside the file. Anything else is skipped and reported.
+
+### `aim ask`
+
+Answer a question about the repository. This is not limited to the current diff and it is not a review. The final answer is prose.
+
+```bash
+aim ask "why is the diff annotated before the model sees it?"
+aim ask "where is the default branch chosen?" --path Aim/Review
+aim ask "what does file_read refuse to open?" --max-rounds 6 --no-agent
+```
+
+**Options:**
+- `--path <path>`: repo-relative file or directory to focus on. Repeat for another path. The answer may still read other files when it needs them. A path outside the repository is rejected.
+- `--agent`: on by default. Uses `file_read`, `code_search`, skills (`load_skill`, `read_skill_resource`, `run_skill_script`) when skills are configured, and `report_progress` on stderr.
+- `--no-agent`: do not read or search the repo. Not with `--agent`.
+- `--max-rounds <n>`: same 1–40 cap as review. Overrides `maxreviewrounds`.
+- `--background`, `--timeout`: extra context, and an optional minute limit. `--timeout` does not read `reviewtimeoutminutes`.
+- `-v, --verbose`: print the raw AI API response on stderr, with API keys and authorization headers redacted.
+
+Ask uses `apikey`, `apiendpoint`, and `model`. It does not use `reviewmodel`. The answer follows the language of the code, its comments, and the question.
+
+### `aim hook`
+
+Install a `prepare-commit-msg` hook so an empty `git commit` can be filled by Aim. The hook does not push.
+
+```bash
+aim hook install
+aim hook uninstall
+```
+
+`aim hook install` writes `.git/hooks/prepare-commit-msg` (or the directory from `git rev-parse --git-path hooks` when `core.hooksPath` is set). It refuses to replace a hook it did not write unless you pass `--force`. `aim hook uninstall` removes the file only when it contains the `aim-hook: prepare-commit-msg` marker.
+
+The hook skips when git already has a message: `git commit -m`, `--amend`, a merge, a squash, or a template. It also skips when `AIM_COMMIT_HOOK` is already set, so it cannot call itself. A missing `aim` on `PATH` aborts the commit with a clear error. A missing API key aborts the commit and tells you to run `aim config --set apikey=...`.
+
+Disable it without deleting your config:
+
+```bash
+aim hook uninstall
+# or
+chmod -x .git/hooks/prepare-commit-msg
+```
+
+`aim commit --hook --message-file <file>` writes a message and does not run `git commit`, even when `autocommit` is true. The installed hook calls `aim hook prepare`, which is the same write path. `aim commit` refuses to run `git commit` while `AIM_COMMIT_HOOK=1`. `aim hook prepare -v` prints the raw API response, with API keys and authorization headers redacted.
 
 ### `aim search`
 
@@ -305,7 +425,7 @@ Manage configuration settings.
 | `maxsubjectlength` | Max characters in subject line | `72`                        |
 | `diffnameonly` | Show only file names in diff | `false`                     |
 | `maxdiffchars` | Size budget. `aim commit` falls back to file names above this. `aim review` keeps each call or group within it and splits a larger diff by directory. `0` = no character cap | `80000` |
-| `reviewmodel` | Model for `aim review`. Empty uses `model` | _(empty)_ |
+| `reviewmodel` | Model for `aim review`. Empty uses `model`. `describe`, `explain`, and `ask` use `model` | _(empty)_ |
 | `maxreviewcomments` | Maximum review comments to print | `20` |
 | `maxreviewrounds` | Maximum review agent tool rounds | `10` |
 | `maxtoolresultchars` | Maximum characters returned by one review tool | `12000` |
@@ -392,7 +512,7 @@ AIM generates commit messages following these conventions:
 
 - **.NET 11**: Native AOT compilation. Code search is the vendored [ngrep](https://github.com/huiyuanai709/ngrep) library (v0.20.0), SIMD scanners included
 - **OpenAI SDK**: Official OpenAI .NET library (v2.14.0)
-- **Microsoft Agent Framework**: `ChatClientAgent` for the `aim review` tool loop (on by default; `--no-agent` turns it off), and `AgentSkillsProvider` for `SKILL.md` skills (v1.25.0). Microsoft.Extensions.AI is the chat client underneath that agent.
+- **Microsoft Agent Framework**: `ChatClientAgent` for the `aim review`, `aim explain`, and `aim ask` tool loop (on by default; `--no-agent` turns it off), and `AgentSkillsProvider` for `SKILL.md` skills (v1.25.0). Microsoft.Extensions.AI is the chat client underneath that agent. `aim describe` is one model call, or group notes plus one document when the diff is split.
 - **System.CommandLine**: Modern command-line parsing (v2.0.12)
 - **Microsoft.Extensions.Configuration**: Robust configuration management
 
@@ -401,6 +521,29 @@ AIM generates commit messages following these conventions:
 - .NET 11 SDK (`11.0.100` or a later 11.0 feature band; see `global.json`)
 - Git installed and available in PATH
 - OpenAI API key or compatible API endpoint
+
+## GitHub Action
+
+Aim does not run a model on its own pull requests. The example workflow is [docs/examples/aim-review.yml](docs/examples/aim-review.yml). Copy that file to `.github/workflows/aim-review.yml` in a repository you want reviewed, and copy [`.github/actions/aim-review`](.github/actions/aim-review) next to it (or call `huiyuanai709/Aim/.github/actions/aim-review` at a ref that contains the action).
+
+The action runs `aim review --format json` on the pull request and posts the comments. `--no-agent` is the default so the runner does not execute skill scripts. Set the `agent` input to `true` to leave the agent on.
+
+The workflow should set:
+
+```yaml
+permissions:
+  contents: read
+  pull-requests: write
+```
+
+Secrets:
+
+- `AIM_API_KEY`: the model key. The example passes it as `api-key`. Do not commit a key.
+- `GITHUB_TOKEN`: provided by Actions. It is enough to post the review when `pull-requests: write` is granted. You do not need a personal access token.
+
+The `version` input downloads a release archive for the runner (`aim-linux-x64.tar.gz`, `aim-win-x64.zip`, `aim-osx-arm64.tar.gz`, or `aim-osx-x64.tar.gz`). `v1.12.0` already includes `aim review --format json`. To use a build that is not released yet, publish Aim yourself and pass `aim-path`.
+
+Inline comments that GitHub rejects, because the line is not in the pull request diff, are posted as one summary comment instead. The action does not apply `suggestion_code` and does not push.
 
 ## 🤝 Contributing
 
@@ -429,6 +572,11 @@ Make sure you've staged your changes with `git add` first, or use `aim commit --
 
 ### "API key is required"
 Set your API key with: `aim config --set apikey=YOUR_KEY`
+
+A `prepare-commit-msg` hook aborts `git commit` with the same error when the key is missing. Uninstall it with `aim hook uninstall`, or skip the hook for one commit by passing `-m`.
+
+### "Refusing to modify the worktree without --yes"
+`aim apply` and `aim review --apply` ask before they write. Pass `--yes` when standard input is not a terminal.
 
 ### "Error calling AI API"
 Check your API endpoint and ensure your API key is valid. Verify network connectivity.

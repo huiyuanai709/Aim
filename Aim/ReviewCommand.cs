@@ -8,7 +8,7 @@ public class ReviewCommand : Command
 {
     public ReviewCommand() : base(
         "review",
-        "Review a git diff and print AI line comments. Defaults to staged changes, with the review agent on. Pass --no-agent to turn the agent off. Use --branch for default-branch...HEAD. Large diffs are split into directory groups and reviewed together. Line numbers refer to the new file and are best-effort.")
+        "Review a git diff and print AI line comments. Defaults to staged changes, with the review agent on. Pass --no-agent to turn the agent off. Use --branch for default-branch...HEAD. Large diffs are split into directory groups and reviewed together. Line numbers refer to the new file and are best-effort. Pass --apply to preview and apply suggestion_code after the review.")
     {
         Option<string?> fromOption = new("--from")
         {
@@ -83,6 +83,18 @@ public class ReviewCommand : Command
         {
             Description = "Print the files and groups that would be reviewed, then exit. Does not call the model and does not need an API key."
         };
+        Option<bool> applyOption = new("--apply")
+        {
+            Description = "After a successful review, preview suggestion_code edits and apply them to the worktree. Asks first unless --yes is set. Does not push."
+        };
+        Option<bool> yesOption = new("--yes")
+        {
+            Description = "With --apply, skip the confirmation prompt and write suggestion_code edits. Does not push."
+        };
+        Option<bool> commitSuggestionsOption = new("--commit-suggestions")
+        {
+            Description = "With --apply, after a successful apply create a local commit with message \"fixup: apply review suggestions\". Off by default. Does not amend, push, or force-push."
+        };
 
         Options.Add(fromOption);
         Options.Add(toOption);
@@ -99,6 +111,9 @@ public class ReviewCommand : Command
         Options.Add(timeoutOption);
         Options.Add(budgetOption);
         Options.Add(previewOption);
+        Options.Add(applyOption);
+        Options.Add(yesOption);
+        Options.Add(commitSuggestionsOption);
 
         SetAction(async (parseResult, cancellationToken) =>
         {
@@ -137,6 +152,15 @@ public class ReviewCommand : Command
             }
 
             var preview = parseResult.GetValue(previewOption);
+            var applySuggestions = parseResult.GetValue(applyOption);
+            var applyYes = parseResult.GetValue(yesOption);
+            var commitSuggestions = parseResult.GetValue(commitSuggestionsOption);
+            if (!TryValidateApply(preview, applySuggestions, applyYes, commitSuggestions, out var applyError))
+            {
+                Console.Error.WriteLine(applyError);
+                return 1;
+            }
+
             if (!TryParseMaxRounds(parseResult.GetValue(maxRoundsOption), out var maxRoundsCli, out var maxRoundsError))
             {
                 Console.Error.WriteLine(maxRoundsError);
@@ -423,7 +447,21 @@ public class ReviewCommand : Command
                         workingDirectory: Environment.CurrentDirectory,
                         revision: ReviewAgentLimits.ToolRevision(target));
                 Console.WriteLine(rendered);
-                return 0;
+                if (!applySuggestions)
+                    return 0;
+
+                return ApplyFlow.Run(new ApplyRequest
+                {
+                    Comments = parsed.Comments,
+                    WorkingDirectory = Environment.CurrentDirectory,
+                    Yes = applyYes,
+                    Commit = commitSuggestions,
+                    InputRedirected = Console.IsInputRedirected,
+                    NoSuggestionsAreError = false,
+                    Preview = Console.Error,
+                    Output = Console.Error,
+                    Error = Console.Error
+                });
             }
 
             try
@@ -665,21 +703,32 @@ public class ReviewCommand : Command
         return true;
     }
 
-    internal static bool TryParseTarget(ParseResult parseResult, out ReviewTarget target, out string error)
+    internal static bool TryValidateApply(bool preview, bool apply, bool yes, bool commitSuggestions, out string error)
     {
-        var commitOption = parseResult.CommandResult.Command.Options.Single(option => option.Name == "--commit");
-        var commitSpecified = parseResult.GetResult(commitOption) is { Implicit: false };
-        return ReviewTarget.TryParse(
-            parseResult.GetValue<string?>("--from"),
-            parseResult.GetValue<string?>("--to"),
-            parseResult.GetValue<string?>("--commit"),
-            parseResult.GetValue<bool>("--branch"),
-            parseResult.GetValue<bool>("--first-commit"),
-            parseResult.GetValue<string>("--format"),
-            out target,
-            out error,
-            commitSpecified);
+        if (yes && !apply)
+        {
+            error = "Error: --yes applies suggestions and requires --apply.";
+            return false;
+        }
+
+        if (commitSuggestions && !apply)
+        {
+            error = "Error: --commit-suggestions requires --apply.";
+            return false;
+        }
+
+        if (apply && preview)
+        {
+            error = "Error: --apply cannot be combined with --preview.";
+            return false;
+        }
+
+        error = "";
+        return true;
     }
+
+    internal static bool TryParseTarget(ParseResult parseResult, out ReviewTarget target, out string error) =>
+        DiffCli.TryParseTarget(parseResult, parseResult.GetValue<string>("--format"), out target, out error);
 
     private static int WriteSingleGroupFailure(ReviewGroupOutcome outcome, int timeoutMinutes)
     {
@@ -724,7 +773,7 @@ public class ReviewCommand : Command
             ? $"{ReviewParallelLimits.FormatMinutes(timeoutMinutes)} timeout per group"
             : "no per-group timeout";
 
-    private static bool TryParseMaxRounds(string? text, out int? rounds, out string error)
+    internal static bool TryParseMaxRounds(string? text, out int? rounds, out string error)
     {
         rounds = null;
         error = "";

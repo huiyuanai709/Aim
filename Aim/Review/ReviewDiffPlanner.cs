@@ -168,14 +168,15 @@ internal static class ReviewDiffPlanner
         bool agent,
         int concurrency,
         int timeoutMinutes,
-        int maxTokensBudget)
+        int maxTokensBudget,
+        string subject = "Review")
     {
         var sb = new StringBuilder();
-        sb.Append("Review target: ").Append(targetDescription).Append('\n');
+        sb.Append(subject).Append(" target: ").Append(targetDescription).Append('\n');
 
         if (plan.Unsplit)
         {
-            AppendMode(sb, parallel: false, agent);
+            AppendMode(sb, parallel: false, agent, subject);
             sb.Append("This diff has no per-file headers, so Aim cannot split it into groups.\n");
             if (plan.MaxDiffChars > 0)
             {
@@ -190,7 +191,7 @@ internal static class ReviewDiffPlanner
 
         var fileCount = plan.Groups.Sum(group => group.Files.Count);
         var parallel = plan.Groups.Count > 1;
-        AppendMode(sb, parallel, agent);
+        AppendMode(sb, parallel, agent, subject);
         sb.Append("Reviewable files: ")
             .Append(fileCount.ToString(CultureInfo.InvariantCulture))
             .Append('\n');
@@ -276,10 +277,14 @@ internal static class ReviewDiffPlanner
         return sb.ToString().TrimEnd();
     }
 
-    public static string FormatNameOnlyPreview(string targetDescription, string diff, bool truncated)
+    public static string FormatNameOnlyPreview(
+        string targetDescription,
+        string diff,
+        bool truncated,
+        string subject = "Review")
     {
         var sb = new StringBuilder();
-        sb.Append("Review target: ").Append(targetDescription).Append('\n');
+        sb.Append(subject).Append(" target: ").Append(targetDescription).Append('\n');
         sb.Append("Mode: single call (file names only)\n");
         sb.Append("File names cannot be grouped into patches. Aim sends them in one call.\n");
         if (truncated)
@@ -596,11 +601,15 @@ internal static class ReviewDiffPlanner
     private static string DisplayDirectory(string directory) =>
         directory.Length == 0 ? "(root)" : directory;
 
-    private static void AppendMode(StringBuilder sb, bool parallel, bool agent)
+    private static void AppendMode(StringBuilder sb, bool parallel, bool agent, string subject)
     {
         sb.Append(parallel ? "Mode: parallel groups" : "Mode: single call");
         if (agent)
-            sb.Append(", with the review agent");
+        {
+            sb.Append(", with the ");
+            sb.Append(subject == "Review" ? "review agent" : "agent");
+        }
+
         sb.Append('\n');
     }
 
