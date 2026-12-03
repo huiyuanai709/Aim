@@ -16,7 +16,17 @@ internal static class ReviewAgentLimits
     // use up the planning recoveries. Each recovery is another turn on the same session.
     public const int MaxEmptyRecoveries = 3;
 
-    public static bool TryResolveRounds(int? fromCli, int configured, bool agentEnabled, out int rounds, out string? note, out string error)
+    public static bool TryResolveRounds(int? fromCli, int configured, bool agentEnabled, out int rounds, out string? note, out string error) =>
+        TryResolveRounds(fromCli, configured, agentEnabled, "review agent", out rounds, out note, out error);
+
+    public static bool TryResolveRounds(
+        int? fromCli,
+        int configured,
+        bool agentEnabled,
+        string agentLabel,
+        out int rounds,
+        out string? note,
+        out string error)
     {
         note = null;
         if (fromCli is int cli)
@@ -30,7 +40,7 @@ internal static class ReviewAgentLimits
 
             rounds = cli;
             if (!agentEnabled)
-                note = "Note: --max-rounds applies only when the review agent is on. It is ignored with --no-agent.";
+                note = $"Note: --max-rounds applies only when the {agentLabel} is on. It is ignored with --no-agent.";
 
             error = "";
             return true;

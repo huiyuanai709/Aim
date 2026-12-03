@@ -2,6 +2,8 @@
 .ngrep/
 bin/
 obj/
+__pycache__/
+*.pyc
 nupkg/
 /packages/
 riderModule.iml
