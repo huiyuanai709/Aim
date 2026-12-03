@@ -78,6 +78,7 @@ Generate AI-powered commit messages for staged changes.
 **Options:**
 - `-a, --all`: Stage all changes (`git add .`) before generating message
 - `--amend`: Generate message for amending the last commit
+- `-v, --verbose`: Print the raw AI API response on stderr. API keys and authorization headers are redacted. The same flag works on `aim review`, and as `aim --verbose`.
 
 **Examples:**
 ```bash
@@ -89,6 +90,9 @@ aim commit --all
 
 # Generate message to amend last commit
 aim commit --amend
+
+# Print the raw API response when a provider returns an unexpected body
+aim commit -v
 ```
 
 ### `aim review`
@@ -110,6 +114,7 @@ Review a diff and print AI line comments. The default input is staged changes (`
 - `--timeout <minutes>`: optional limit on each review call, in minutes (1–60). Pass `0` for no limit. Default: no limit. When the flag is omitted, `reviewtimeoutminutes` is used (`0` means no limit). A positive limit also raises the HTTP timeout above the OpenAI client's about 100 second default.
 - `--max-tokens-budget <n>`: optional cap on how much diff text is sent. Aim estimates tokens as the group diff length divided by 4. The first group is always sent. Aim does not start a later group when the estimate would pass this number. Comments from the groups that finished are still printed.
 - `--preview`: print the files and groups that would be reviewed, then exit. Does not call the model and does not need an API key.
+- `-v, --verbose`: print the raw AI API response on stderr, with API keys and authorization headers redacted.
 
 Line numbers refer to the **new file** in the diff. Aim writes those numbers onto the diff before calling the model. It does not relocate comments afterward, so a line that does not match the file on disk is best-effort.
 

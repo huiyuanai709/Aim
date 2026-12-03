@@ -19,6 +19,18 @@ public class EmptyPayloadChatClientTests
     }
 
     [Fact]
+    public async Task EmptyApiResponseBecomesAnEmptyPayload()
+    {
+        var inner = new OnceChatClient(() =>
+            throw new ApiResponseException("The API returned an empty response (HTTP 200).", empty: true));
+        var client = new EmptyPayloadChatClient(inner);
+
+        var response = await client.GetResponseAsync([new ChatMessage(ChatRole.User, "review")]);
+
+        Assert.True(EmptyPayloadChatClient.IsMarked(response.AdditionalProperties));
+    }
+
+    [Fact]
     public async Task EmptyJsonBodyBecomesAnEmptyPayload()
     {
         var inner = new OnceChatClient(() => throw new JsonException(
