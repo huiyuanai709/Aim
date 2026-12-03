@@ -300,7 +300,9 @@ aim describe --commit --preview
 
 Explain what changed and, when the diff or the surrounding code supports it, why. Same targeting flags as `aim describe` and `aim review`. This is not a review: it does not list bugs, security findings, or convention and style nits.
 
-The agent is on by default and may call `file_read`, `code_search`, skills, and `report_progress`, the same tools as `aim review`. `--no-agent` sends the diff without those tools. `--max-rounds` works the same way. A split diff is explained in groups, then rewritten into one explanation. Only that explanation is printed.
+The agent is on by default and may call `file_read`, `code_search`, skills, and `report_progress`, the same tools as `aim review`. `--no-agent` sends the diff without those tools. `--max-rounds` works the same way. A split diff is explained in groups, then rewritten into one explanation. Only that explanation is printed. Group notes use the same completion check as the final explanation.
+
+If the model stops on planning or status prose instead of the explanation, Aim prints a short excerpt of that prose on stderr and continues the same conversation. The model can still call tools, and the final message must be the explanation. That continuation is separate from an empty reply, and it is bounded. If the reply is still only a plan, explain fails and prints the raw response. It does not print the plan as the explanation. A one-line explanation, such as a rename, is a finished answer. `--max-rounds` stays at the review default (10). The cap ends one tool loop, including its last tool-free round. A plan at that point is continued on the same session, which starts another loop. `--no-agent` has no tool session to continue, so a plan is the same error.
 
 **Options:**
 - `--format text|json`: prose (default) or one JSON object, `{"summary","changes":[{"path","what","why"}]}`, for scripts. That object is not the review comment schema.
@@ -337,6 +339,8 @@ The same placement rules as `aim review --apply` apply: the path must stay insid
 ### `aim ask`
 
 Answer a question about the repository. This is not limited to the current diff and it is not a review. The final answer is prose.
+
+If the model stops on planning or status prose instead of the answer, Aim prints a short excerpt on stderr and continues the same conversation. The model can still call tools, and the final message must be the answer. That continuation is bounded and separate from an empty reply. If the reply is still only a plan, ask fails and prints the raw response instead of using the plan as the answer. A short answer is finished. `--max-rounds` is the same cap as review. A plan returned when that cap ends the tool loop is continued on the same session. `--no-agent` has no tool session to continue, so a plan is an error.
 
 ```bash
 aim ask "why is the diff annotated before the model sees it?"

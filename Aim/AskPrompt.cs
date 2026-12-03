@@ -7,6 +7,9 @@ internal static class AskPrompt
     public const string EmptyContinuation =
         "The previous reply was empty. Continue and answer the question. You may call tools. When you finish, return the answer in prose. Do not return a review JSON array.";
 
+    public const string Continuation =
+        "The previous reply was a plan or a status update, not the answer. Continue and answer the question. You may call tools. When you finish, return only the answer in prose. Do not describe your plan, and do not return a review JSON array.";
+
     public const int MaxQuestionChars = 20_000;
 
     public static string Build(string question, IReadOnlyList<string> paths, string? background, bool agent)

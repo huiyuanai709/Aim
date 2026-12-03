@@ -225,6 +225,114 @@ public class ProseCommandTests
     }
 
     [Fact]
+    public async Task ExplainPrintsAOneLineRenameAndNotAPlan()
+    {
+        using var repo = new TempGitRepo();
+        repo.Write("src/A.txt", "alpha\n");
+        repo.Git("add", "src/A.txt");
+        var output = new StringWriter();
+        var code = await ExplainRunner.RunAsync(new ExplainRun
+        {
+            Target = Staged(),
+            Config = new ConfigManager.Config { ApiKey = "test", Model = "m" },
+            Agent = true,
+            WorkingDirectory = repo.Path,
+            Output = output,
+            Error = new StringWriter(),
+            Complete = (_, _) => Task.FromResult("Renames Foo to Bar.")
+        }, CancellationToken.None);
+
+        Assert.Equal(0, code);
+        Assert.Equal("Renames Foo to Bar.\n", output.ToString());
+    }
+
+    [Fact]
+    public async Task ExplainDoesNotPrintAPlanningSentenceAsTheExplanation()
+    {
+        using var repo = new TempGitRepo();
+        repo.Write("src/A.txt", "alpha\n");
+        repo.Git("add", "src/A.txt");
+        var output = new StringWriter();
+        var error = new StringWriter();
+        var code = await ExplainRunner.RunAsync(new ExplainRun
+        {
+            Target = Staged(),
+            Config = new ConfigManager.Config { ApiKey = "test", Model = "m" },
+            Agent = true,
+            WorkingDirectory = repo.Path,
+            Output = output,
+            Error = error,
+            Complete = (_, _) => Task.FromResult(ProseAgentRecoveryTests.ReportedPlan)
+        }, CancellationToken.None);
+
+        Assert.Equal(1, code);
+        Assert.Equal("", output.ToString());
+        var err = error.ToString();
+        Assert.Contains("plan instead of an explanation", err, StringComparison.Ordinal);
+        Assert.Contains(ProseAgentRecoveryTests.ReportedPlan, err, StringComparison.Ordinal);
+        Assert.DoesNotContain("▶ " + ProseAgentRecoveryTests.ReportedPlan, err, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ExplainJsonDoesNotTreatAPlanAsTheDocument()
+    {
+        using var repo = new TempGitRepo();
+        repo.Write("src/A.txt", "alpha\n");
+        repo.Git("add", "src/A.txt");
+        var output = new StringWriter();
+        var error = new StringWriter();
+        var code = await ExplainRunner.RunAsync(new ExplainRun
+        {
+            Target = Staged(),
+            Config = new ConfigManager.Config { ApiKey = "test", Model = "m" },
+            Agent = true,
+            Json = true,
+            WorkingDirectory = repo.Path,
+            Output = output,
+            Error = error,
+            Complete = (_, _) => Task.FromResult(ProseAgentRecoveryTests.ReportedPlan)
+        }, CancellationToken.None);
+
+        Assert.Equal(1, code);
+        Assert.Equal("", output.ToString());
+        Assert.Contains("JSON object", error.ToString(), StringComparison.Ordinal);
+        Assert.Contains(ProseAgentRecoveryTests.ReportedPlan, error.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ExplainGroupNotesThatAreOnlyAPlanAreNotTheExplanation()
+    {
+        using var repo = new TempGitRepo();
+        repo.Write("a/One.txt", new string('a', 700) + "\n");
+        repo.Write("b/Two.txt", new string('b', 700) + "\n");
+        repo.Git("add", "a/One.txt", "b/Two.txt");
+        var output = new StringWriter();
+        var error = new StringWriter();
+        var calls = 0;
+        var code = await ExplainRunner.RunAsync(new ExplainRun
+        {
+            Target = Staged(),
+            Config = new ConfigManager.Config { ApiKey = "test", Model = "m", MaxDiffChars = 1200 },
+            Agent = true,
+            WorkingDirectory = repo.Path,
+            Output = output,
+            Error = error,
+            Complete = (prompt, _) =>
+            {
+                calls++;
+                Assert.StartsWith(ExplainPrompt.NotesLead, prompt, StringComparison.Ordinal);
+                return Task.FromResult(ProseAgentRecoveryTests.ReportedPlan);
+            }
+        }, CancellationToken.None);
+
+        Assert.Equal(1, code);
+        Assert.True(calls >= 2, $"expected a plan from each group, got {calls}");
+        Assert.Equal("", output.ToString());
+        Assert.Contains("plan instead of an explanation", error.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain(ProseAgentRecoveryTests.ReportedPlan, output.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void ExplainJsonRejectsAReviewArray()
     {
         Assert.False(ExplainJson.TryNormalize(
@@ -272,6 +380,33 @@ public class ProseCommandTests
 
         Assert.Equal(0, code);
         Assert.Equal("Pay is a placeholder.\n", output.ToString());
+    }
+
+    [Fact]
+    public async Task AskDoesNotPrintAPlanningSentenceAsTheAnswer()
+    {
+        using var repo = new TempGitRepo();
+        repo.Write("src/Pay.cs", "class Pay { }\n");
+        repo.Git("add", "src/Pay.cs");
+        repo.Git("commit", "-m", "init");
+        var output = new StringWriter();
+        var error = new StringWriter();
+        var code = await AskRunner.RunAsync(new AskRun
+        {
+            Question = "Why is Pay an empty class?",
+            Agent = true,
+            Config = new ConfigManager.Config { ApiKey = "test", Model = "m" },
+            WorkingDirectory = repo.Path,
+            Output = output,
+            Error = error,
+            Complete = (_, _) => Task.FromResult(ProseAgentRecoveryTests.ReportedPlan)
+        }, CancellationToken.None);
+
+        Assert.Equal(1, code);
+        Assert.Equal("", output.ToString());
+        var err = error.ToString();
+        Assert.Contains("plan instead of an answer", err, StringComparison.Ordinal);
+        Assert.Contains(ProseAgentRecoveryTests.ReportedPlan, err, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -332,9 +467,9 @@ public class ProseCommandTests
                 Progress = TextWriter.Null,
                 Instructions = "Explain the change in prose.",
                 AgentName = "aim-explain",
-                IsComplete = static text => !string.IsNullOrWhiteSpace(text),
-                IncompleteContinuation = ReviewPrompt.JsonContinuation,
-                EmptyContinuation = ExplainPrompt.EmptyContinuation,
+                IsComplete = ExplainRunner.Completion(json: false).IsComplete,
+                IncompleteContinuation = ExplainRunner.Completion(json: false).Incomplete,
+                EmptyContinuation = ExplainRunner.Completion(json: false).Empty,
                 ContinuingStatus = " Continuing."
             },
             "Explain the diff.",
@@ -343,6 +478,9 @@ public class ProseCommandTests
 
         Assert.Equal("The handler checks the order id.", raw);
         Assert.Single(script.Requests);
+        Assert.DoesNotContain(
+            script.Requests.SelectMany(messages => messages),
+            message => (message.Text ?? "").Contains(ExplainPrompt.Continuation, StringComparison.Ordinal));
         Assert.DoesNotContain(
             script.Requests.SelectMany(messages => messages),
             message => (message.Text ?? "").Contains(ReviewPrompt.JsonContinuation, StringComparison.Ordinal));

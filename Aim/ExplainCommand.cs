@@ -228,6 +228,13 @@ internal static class ExplainRunner
             run.Error.WriteLine("Error: " + ex.Message);
             return 1;
         }
+        catch (ProseIncompleteException ex)
+        {
+            run.Error.WriteLine("Error: " + ex.Message);
+            run.Error.WriteLine("Raw response:");
+            run.Error.WriteLine(Excerpt(ex.Response));
+            return 1;
+        }
         catch (TimeoutException ex)
         {
             run.Error.WriteLine("Error: " + ex.Message);
@@ -240,7 +247,14 @@ internal static class ExplainRunner
         }
     }
 
-    private static Task<string> CompleteAsync(
+    // Group notes stay prose when --format json, so they use the text check.
+    // A plan is not an explanation in either case. JSON still has to be the object.
+    internal static (Func<string, bool> IsComplete, string Incomplete, string Empty) Completion(bool json) =>
+        json
+            ? (ExplainJson.IsComplete, ExplainPrompt.JsonContinuation, ExplainPrompt.JsonEmptyContinuation)
+            : (ProseAnswer.IsComplete, ExplainPrompt.Continuation, ExplainPrompt.EmptyContinuation);
+
+    private static async Task<string> CompleteAsync(
         ExplainRun run,
         AgentSetup? setup,
         OpenAI.OpenAIClient? client,
@@ -250,41 +264,49 @@ internal static class ExplainRunner
         string prompt,
         CancellationToken cancellationToken)
     {
-        if (run.Complete is not null)
-            return run.Complete(prompt, cancellationToken);
-
         var notes = prompt.StartsWith(ExplainPrompt.NotesLead, StringComparison.Ordinal);
         var json = run.Json && !notes;
-        Func<string, bool> done = json
-            ? ExplainJson.IsComplete
-            : static text => !string.IsNullOrWhiteSpace(text);
-        var request = run.Agent
-            ? AgentSetupResolver.CreateRequest(
-                setup!,
-                directory,
-                ExplainPrompt.Instructions(
+        string text;
+        if (run.Complete is not null)
+        {
+            text = await run.Complete(prompt, cancellationToken);
+        }
+        else
+        {
+            var (isComplete, incomplete, empty) = Completion(json);
+            var request = run.Agent
+                ? AgentSetupResolver.CreateRequest(
+                    setup!,
+                    directory,
+                    ExplainPrompt.Instructions(
+                        loaded.NameOnly,
+                        setup!.Skills is { Directories.Count: > 0 },
+                        json),
+                    "aim-explain",
+                    "Explains a git diff and can read files, search the repository, and load skills before answering.",
                     loaded.NameOnly,
-                    setup!.Skills is { Directories.Count: > 0 },
-                    json),
-                "aim-explain",
-                "Explains a git diff and can read files, search the repository, and load skills before answering.",
-                loaded.NameOnly,
-                ReviewAgentLimits.ToolRevision(loaded.Target),
-                run.Error,
-                done,
-                json ? ExplainPrompt.JsonContinuation : ExplainPrompt.EmptyContinuation,
-                json ? ExplainPrompt.JsonEmptyContinuation : ExplainPrompt.EmptyContinuation,
-                exchange)
-            : null;
+                    ReviewAgentLimits.ToolRevision(loaded.Target),
+                    run.Error,
+                    isComplete,
+                    incomplete,
+                    empty,
+                    exchange)
+                : null;
 
-        return ModelCall.InvokeAsync(
-            run.Agent,
-            request,
-            client,
-            setup!.Model,
-            prompt,
-            run.TimeoutMinutes,
-            cancellationToken);
+            text = await ModelCall.InvokeAsync(
+                run.Agent,
+                request,
+                client,
+                setup!.Model,
+                prompt,
+                run.TimeoutMinutes,
+                cancellationToken);
+        }
+
+        if (!json && ProseAnswer.IsPlanningStatus(text))
+            throw new ProseIncompleteException("The model returned a plan instead of an explanation.", text);
+
+        return text;
     }
 
     private static string GroupLabel(ReviewGroup group) =>

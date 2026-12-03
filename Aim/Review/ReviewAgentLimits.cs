@@ -7,8 +7,11 @@ internal static class ReviewAgentLimits
     public const int DefaultToolChars = 12_000;
     public const int MaxToolChars = 200_000;
 
-    // A tool-free assistant message ends the function loop. Review models sometimes
-    // spend that message on a plan. Each recovery is another turn on the same session.
+    // A tool-free assistant message ends the function loop, including the last
+    // tool-free round after the round cap. Review, explain, and ask continue that
+    // same session when the message is only a plan. The cap ends one RunAsync.
+    // Each recovery is another RunAsync, so it gets a fresh round budget.
+    // Explain and ask keep DefaultRounds.
     public const int MaxJsonRecoveries = 3;
 
     // A turn with no assistant text and no tool call, or a model call that returned
