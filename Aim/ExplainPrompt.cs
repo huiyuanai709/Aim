@@ -9,8 +9,11 @@ internal static class ExplainPrompt
     public const string EmptyContinuation =
         "The previous reply was empty. Continue this same explanation. You may call tools. When you finish, return only the explanation. Do not return a review JSON array, and do not list style nits.";
 
+    public const string Continuation =
+        "The previous reply was a plan or a status update, not the explanation. Continue this same explanation. You may call tools. When you finish, return only the explanation. Do not describe your plan, and do not return a review JSON array or a list of style nits.";
+
     public const string JsonContinuation =
-        "That was not the explanation JSON. Return only one JSON object with a summary string and a changes array of objects with path, what, and why. Do not return a review comment array.";
+        "That was not the explanation JSON. Continue this same explanation. You may call tools. When you finish, return only one JSON object with a summary string and a changes array of objects with path, what, and why. Do not describe your plan, and do not return a review comment array.";
 
     public const string JsonEmptyContinuation =
         "The previous reply was empty. Continue this same explanation. You may call tools. When you finish, return only the JSON object from the instructions.";

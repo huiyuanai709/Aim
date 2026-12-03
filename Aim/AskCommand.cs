@@ -173,6 +173,7 @@ internal static class AskRunner
 
         try
         {
+            var (isComplete, incomplete, empty) = Completion();
             string text;
             if (run.Complete is not null)
             {
@@ -189,9 +190,9 @@ internal static class AskRunner
                     nameOnly: false,
                     revision: null,
                     run.Error,
-                    static value => !string.IsNullOrWhiteSpace(value),
-                    AskPrompt.EmptyContinuation,
-                    AskPrompt.EmptyContinuation,
+                    isComplete,
+                    incomplete,
+                    empty,
                     VerboseOption.Log(run.Verbose, run.Config.ApiKey, run.Error));
                 text = await ModelCall.InvokeAsync(
                     true,
@@ -217,6 +218,9 @@ internal static class AskRunner
                     cancellationToken);
             }
 
+            if (ProseAnswer.IsPlanningStatus(text))
+                throw new ProseIncompleteException("The model returned a plan instead of an answer.", text);
+
             var prose = ModelText.FinishProse(text);
             if (prose.Length == 0)
             {
@@ -237,6 +241,13 @@ internal static class AskRunner
             run.Error.WriteLine("Error: " + ex.Message);
             return 1;
         }
+        catch (ProseIncompleteException ex)
+        {
+            run.Error.WriteLine("Error: " + ex.Message);
+            run.Error.WriteLine("Raw response:");
+            run.Error.WriteLine(Excerpt(ex.Response));
+            return 1;
+        }
         catch (TimeoutException ex)
         {
             run.Error.WriteLine("Error: " + ex.Message);
@@ -247,6 +258,19 @@ internal static class AskRunner
             run.Error.WriteLine($"Error calling AI API: {ApiCallErrors.Format(ex)}");
             return 1;
         }
+    }
+
+    internal static (Func<string, bool> IsComplete, string Incomplete, string Empty) Completion() =>
+        (ProseAnswer.IsComplete, AskPrompt.Continuation, AskPrompt.EmptyContinuation);
+
+    private static string Excerpt(string raw)
+    {
+        var trimmed = raw.Trim();
+        const int max = 2000;
+        if (trimmed.Length <= max)
+            return trimmed;
+
+        return trimmed[..max] + "\n...";
     }
 
     private static (bool ok, string root, string error) FindRoot(string? workingDirectory)
