@@ -1,7 +1,4 @@
-using System.ClientModel;
 using System.CommandLine;
-using OpenAI;
-using OpenAI.Chat;
 
 namespace Aim;
 
@@ -95,22 +92,16 @@ Rules:
 Generate only the commit message, nothing else.";
 
             var endpoint = config.ApiEndpoint ?? "https://api.openai.com/v1";
-            var openAI = new OpenAIClient(
-                new ApiKeyCredential(apiKey),
-                new OpenAIClientOptions { Endpoint = new Uri(endpoint) }
-            );
-
-            var chatClient = openAI.GetChatClient(model);
+            var verbose = parseResult.GetValue<bool>(VerboseOption.Name);
+            var log = verbose
+                ? ApiExchangeLog.ToWriter(Console.Error, apiKey)
+                : ApiExchangeLog.Silent(apiKey);
+            var openAI = AimChat.CreateClient(apiKey, endpoint, networkTimeout: null, log);
 
             try
             {
                 Console.WriteLine("Generating commit message...");
-                var response = await chatClient.CompleteChatAsync([
-                        new UserChatMessage(prompt)
-                    ],
-                    null,
-                    cancellationToken);
-                var commitMessage = response.Value.Content[0].Text;
+                var commitMessage = await AimChat.CompleteAsync(openAI, model, prompt, cancellationToken);
 
                 if (string.IsNullOrEmpty(commitMessage))
                 {
@@ -146,7 +137,7 @@ Generate only the commit message, nothing else.";
             }
             catch (Exception ex)
             {
-                Console.Error.WriteLine($"Error calling AI API: {ex.Message}");
+                Console.Error.WriteLine($"Error calling AI API: {ApiCallErrors.Format(ex)}");
                 return 1;
             }
 

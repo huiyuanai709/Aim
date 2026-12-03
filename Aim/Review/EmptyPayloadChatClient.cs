@@ -8,6 +8,8 @@ namespace Aim;
 /// review loop can retry. An empty <c>choices</c> array makes the OpenAI SDK throw
 /// when it reads the first choice. An empty HTTP body fails JSON parsing. An assistant
 /// message that simply has no text is a normal response and is left alone.
+/// An empty HTTP body is reported as <see cref="ApiResponseException"/> with
+/// <see cref="ApiResponseException.Empty"/> set, which is the same kind of turn.
 /// </summary>
 internal sealed class EmptyPayloadChatClient : DelegatingChatClient
 {
@@ -56,6 +58,9 @@ internal sealed class EmptyPayloadChatClient : DelegatingChatClient
         {
             // ChatCompletion.Content, FinishReason, and ToolCalls all index Choices[0].
             if (current is ArgumentOutOfRangeException { ParamName: "index" })
+                return true;
+
+            if (current is ApiResponseException { Empty: true })
                 return true;
 
             if (current is JsonException json &&

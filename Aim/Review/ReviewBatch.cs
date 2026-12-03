@@ -143,7 +143,7 @@ internal static class ReviewBatch
             {
                 Group = group,
                 Status = ReviewGroupStatus.ApiError,
-                Error = ex.Message
+                Error = ApiCallErrors.Format(ex)
             };
         }
         finally

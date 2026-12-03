@@ -453,6 +453,10 @@ public class ReviewCommand : Command
                         $"Warning: maxtoolresultchars must be from 1 to {ReviewAgentLimits.MaxToolChars}. Using {toolChars}.");
                 }
 
+                var verbose = parseResult.GetValue<bool>(VerboseOption.Name);
+                var exchange = verbose
+                    ? ApiExchangeLog.ToWriter(Console.Error, config.ApiKey)
+                    : ApiExchangeLog.Silent(config.ApiKey);
                 OpenAIClient? client = null;
                 ReviewAgentRequest? agentRequest = null;
                 if (agentEnabled)
@@ -469,12 +473,13 @@ public class ReviewCommand : Command
                         Revision = ReviewAgentLimits.ToolRevision(target),
                         Progress = log,
                         SkillDirectories = skills?.Directories ?? [],
-                        NetworkTimeout = networkTimeout
+                        NetworkTimeout = networkTimeout,
+                        Exchange = exchange
                     };
                 }
                 else
                 {
-                    client = ReviewChat.CreateClient(config.ApiKey!, endpoint, networkTimeout);
+                    client = ReviewChat.CreateClient(config.ApiKey!, endpoint, networkTimeout, exchange);
                 }
 
                 async Task<string> Invoke(string prompt, CancellationToken ct)
@@ -633,7 +638,7 @@ public class ReviewCommand : Command
             }
             catch (Exception ex)
             {
-                Console.Error.WriteLine($"Error calling AI API: {ex.Message}");
+                Console.Error.WriteLine($"Error calling AI API: {ApiCallErrors.Format(ex)}");
                 return 1;
             }
         });

@@ -1,7 +1,5 @@
-using System.ClientModel;
 using Microsoft.Agents.AI;
 using Microsoft.Extensions.AI;
-using OpenAI;
 using OpenAI.Chat;
 using ChatMessage = Microsoft.Extensions.AI.ChatMessage;
 
@@ -21,6 +19,7 @@ internal sealed class ReviewAgentRequest
     public IReadOnlyList<string> SkillDirectories { get; init; } = [];
     public TimeSpan NetworkTimeout { get; init; } =
         ReviewParallelLimits.CancellationTimeout(ReviewParallelLimits.DefaultTimeoutMinutes);
+    public ApiExchangeLog? Exchange { get; init; }
 }
 
 internal static class ReviewAgent
@@ -85,13 +84,8 @@ internal static class ReviewAgent
 
     private static IChatClient CreateModelClient(ReviewAgentRequest request, TimeSpan networkTimeout)
     {
-        var openAI = new OpenAIClient(
-            new ApiKeyCredential(request.ApiKey),
-            new OpenAIClientOptions
-            {
-                Endpoint = new Uri(request.Endpoint),
-                NetworkTimeout = networkTimeout
-            });
+        var log = request.Exchange ?? ApiExchangeLog.Silent(request.ApiKey);
+        var openAI = AimChat.CreateClient(request.ApiKey, request.Endpoint, networkTimeout, log);
         return openAI.GetChatClient(request.Model).AsIChatClient();
     }
 
