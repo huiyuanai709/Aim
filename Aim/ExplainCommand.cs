@@ -52,18 +52,11 @@ public sealed class ExplainCommand : Command
                 return 1;
             }
 
-            if (!ReviewCommand.TryParseMaxRounds(parseResult.GetValue(agent.MaxRounds), out var maxRounds, out var roundsError))
-            {
-                Console.Error.WriteLine(roundsError);
-                return 1;
-            }
-
             return await ExplainRunner.RunAsync(new ExplainRun
             {
                 Target = parsedTarget,
                 Json = format == "json",
                 Agent = agentEnabled,
-                MaxRounds = maxRounds,
                 Config = ConfigManager.LoadConfig(),
                 Preview = parseResult.GetValue(target.Preview),
                 Background = parseResult.GetValue(target.Background),
@@ -83,7 +76,6 @@ internal sealed class ExplainRun
     public required ConfigManager.Config Config { get; init; }
     public bool Json { get; init; }
     public bool Agent { get; init; }
-    public int? MaxRounds { get; init; }
     public bool Preview { get; init; }
     public string? Background { get; init; }
     public string? WorkingDirectory { get; init; }
@@ -127,10 +119,8 @@ internal static class ExplainRunner
             if (!AgentSetupResolver.TryResolve(
                     run.Config,
                     run.Agent,
-                    run.MaxRounds,
                     run.TimeoutMinutes,
                     run.WorkingDirectory,
-                    "agent",
                     out var resolved,
                     out var setupError))
             {

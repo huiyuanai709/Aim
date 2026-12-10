@@ -114,7 +114,6 @@ Review a diff and print AI line comments. The default input is staged changes (`
 - `--format text|json`: human-readable text (default) or a JSON array of comments.
 - `--agent`: use a Microsoft Agent Framework review agent (`ChatClientAgent`) that may call `file_read`, `code_search`, and `report_progress`, and load file-based skills, before the final answer. On by default. The final answer is still the same JSON comment array.
 - `--no-agent`: turn the review agent off. The diff is reviewed without those tools. Not with `--agent`.
-- `--max-rounds <n>`: cap agent tool rounds (1–40). Overrides `maxreviewrounds`. With `--no-agent`, a valid value is ignored after a note on stderr.
 - `--concurrency <n>`: how many groups to review at the same time when a diff is split (1–32). Default: `8`, or `reviewconcurrency`.
 - `--timeout <minutes>`: optional limit on each review call, in minutes (1–60). Pass `0` for no limit. Default: no limit. When the flag is omitted, `reviewtimeoutminutes` is used (`0` means no limit). A positive limit also raises the HTTP timeout above the OpenAI client's about 100 second default.
 - `--max-tokens-budget <n>`: optional cap on how much diff text is sent. Aim estimates tokens as the group diff length divided by 4. The first group is always sent. Aim does not start a later group when the estimate would pass this number. Comments from the groups that finished are still printed.
@@ -145,11 +144,11 @@ By default, each group gets its own agent. A one-call review still uses one agen
 
 When the model returns several tool calls in one response, Aim runs those calls at the same time and then continues with all of their results. The instructions tell the model to send independent `file_read`, `code_search`, and skill reads or scripts in that single turn, and to wait only when a later call needs an earlier result. This is separate from `--concurrency`, which is how many directory groups run at once. Same-turn parallelism still depends on the model emitting more than one tool call in that response. The request asks the provider to allow multiple tool calls; a provider may ignore that.
 
-Tool progress is printed on stderr (`▶ file_read …`, `▶ code_search …`, `▶ report_progress …`, and `▶ run_skill_script …` when a skill script runs). Those lines share one lock, including when several groups run at once and when several tools from one turn run at once, so they do not tear. Tool text is truncated to `maxtoolresultchars` (default 12000). Agent rounds default to `maxreviewrounds` (10). `report_progress` is a status line, separate from that tool-text cap.
+Tool progress is printed on stderr (`▶ file_read …`, `▶ code_search …`, `▶ report_progress …`, and `▶ run_skill_script …` when a skill script runs). Those lines share one lock, including when several groups run at once and when several tools from one turn run at once, so they do not tear. Tool text is truncated to `maxtoolresultchars` (default 12000). `report_progress` is a status line, separate from that tool-text cap. Tool rounds continue until the model returns the review. Cancel the command, or pass `--timeout`, to stop a run. `--max-rounds` is not a flag, and `maxreviewrounds` is not a configuration key.
 
-If the model stops on planning or status prose instead of the JSON array, Aim prints a short excerpt of that prose on stderr and continues the same conversation. The model can still call tools, and it must then return the JSON array. That continuation is bounded. If the JSON is still missing, the review fails and prints the raw response.
+If the model stops on planning or status prose instead of the JSON array, Aim prints a short excerpt of that prose on stderr and continues the same conversation. The model can still call tools, and it must then return the JSON array. That continuation has no retry budget. A plan is not printed as the review. The run ends when the JSON array is returned, when you cancel, or when a timeout you set is reached.
 
-If a turn has no assistant text and no tool call, or the API returns no message at all, Aim stays on that same conversation and asks again. That retry is bounded separately from the prose continuation. `[]` is a finished review with nothing to report, not an empty response. If the empty replies continue, the review fails. When the API sent a finish reason, or the body had no message, the error says so.
+If a turn has no assistant text and no tool call, or the API returns no message at all, Aim stays on that same conversation and asks again. That retry is separate from the planning continuation and has no retry budget. `[]` is a finished review with nothing to report. An empty body is asked again until the model returns the JSON array. When the API sent a finish reason, or the body had no message, the status line on stderr says so.
 
 Aim also registers a Microsoft Agent Framework `AgentSkillsProvider` when the review agent is on and it finds skill directories. `--no-agent` does not load skills. Discovery order is:
 
@@ -240,8 +239,8 @@ aim review --commit HEAD
 # JSON for scripts
 aim review --format json
 
-# The review agent is on by default. Cap its tool rounds.
-aim review --max-rounds 8
+# The review agent is on by default
+aim review
 
 # Review the diff without tools
 aim review --no-agent
@@ -300,13 +299,13 @@ aim describe --commit --preview
 
 Explain what changed and, when the diff or the surrounding code supports it, why. Same targeting flags as `aim describe` and `aim review`. This is not a review: it does not list bugs, security findings, or convention and style nits.
 
-The agent is on by default and may call `file_read`, `code_search`, skills, and `report_progress`, the same tools as `aim review`. `--no-agent` sends the diff without those tools. `--max-rounds` works the same way. A split diff is explained in groups, then rewritten into one explanation. Only that explanation is printed. Group notes use the same completion check as the final explanation.
+The agent is on by default and may call `file_read`, `code_search`, skills, and `report_progress`, the same tools as `aim review`. `--no-agent` sends the diff without those tools. A split diff is explained in groups, then rewritten into one explanation. Only that explanation is printed. Group notes use the same completion check as the final explanation. Tool rounds continue until the explanation is returned. Cancel the command, or pass `--timeout`, to stop a run.
 
-If the model stops on planning or status prose instead of the explanation, Aim prints a short excerpt of that prose on stderr and continues the same conversation. The model can still call tools, and the final message must be the explanation. That continuation is separate from an empty reply, and it is bounded. If the reply is still only a plan, explain fails and prints the raw response. It does not print the plan as the explanation. A one-line explanation, such as a rename, is a finished answer. `--max-rounds` stays at the review default (10). The cap ends one tool loop, including its last tool-free round. A plan at that point is continued on the same session, which starts another loop. `--no-agent` has no tool session to continue, so a plan is the same error.
+If the model stops on planning or status prose instead of the explanation, Aim prints a short excerpt of that prose on stderr and continues the same conversation. The model can still call tools, and the final message must be the explanation. That continuation is separate from an empty reply. Neither one has a retry budget. A plan is not printed as the explanation. A one-line explanation, such as a rename, is a finished answer. An empty reply is asked again on the same session until the explanation is returned. A tool-free plan ends that tool loop, and Aim continues the same session. `--no-agent` has no tool session to continue, so a plan is an error and the raw response is printed.
 
 **Options:**
 - `--format text|json`: prose (default) or one JSON object, `{"summary","changes":[{"path","what","why"}]}`, for scripts. That object is not the review comment schema.
-- `--agent` / `--no-agent`, `--max-rounds`, `--preview`, `--background`, `--timeout`, `--concurrency`, `--max-tokens-budget`.
+- `--agent` / `--no-agent`, `--preview`, `--background`, `--timeout`, `--concurrency`, `--max-tokens-budget`.
 - `-v, --verbose`: print the raw AI API response on stderr, with API keys and authorization headers redacted.
 
 Explain uses `model`, not `reviewmodel`. `--timeout` does not read `reviewtimeoutminutes`.
@@ -340,19 +339,18 @@ The same placement rules as `aim review --apply` apply: the path must stay insid
 
 Answer a question about the repository. This is not limited to the current diff and it is not a review. The final answer is prose.
 
-If the model stops on planning or status prose instead of the answer, Aim prints a short excerpt on stderr and continues the same conversation. The model can still call tools, and the final message must be the answer. That continuation is bounded and separate from an empty reply. If the reply is still only a plan, ask fails and prints the raw response instead of using the plan as the answer. A short answer is finished. `--max-rounds` is the same cap as review. A plan returned when that cap ends the tool loop is continued on the same session. `--no-agent` has no tool session to continue, so a plan is an error.
+If the model stops on planning or status prose instead of the answer, Aim prints a short excerpt on stderr and continues the same conversation. The model can still call tools, and the final message must be the answer. That continuation is separate from an empty reply. Neither one has a retry budget. A plan is not printed as the answer. A short answer is finished. An empty reply is asked again on the same session until the answer is returned. Tool rounds continue until that answer is returned. Cancel the command, or pass `--timeout`, to stop a run. A tool-free plan ends that tool loop, and Aim continues the same session. `--no-agent` has no tool session to continue, so a plan is an error.
 
 ```bash
 aim ask "why is the diff annotated before the model sees it?"
 aim ask "where is the default branch chosen?" --path Aim/Review
-aim ask "what does file_read refuse to open?" --max-rounds 6 --no-agent
+aim ask "what does file_read refuse to open?" --no-agent
 ```
 
 **Options:**
 - `--path <path>`: repo-relative file or directory to focus on. Repeat for another path. The answer may still read other files when it needs them. A path outside the repository is rejected.
 - `--agent`: on by default. Uses `file_read`, `code_search`, skills (`load_skill`, `read_skill_resource`, `run_skill_script`) when skills are configured, and `report_progress` on stderr.
 - `--no-agent`: do not read or search the repo. Not with `--agent`.
-- `--max-rounds <n>`: same 1–40 cap as review. Overrides `maxreviewrounds`.
 - `--background`, `--timeout`: extra context, and an optional minute limit. `--timeout` does not read `reviewtimeoutminutes`.
 - `-v, --verbose`: print the raw AI API response on stderr, with API keys and authorization headers redacted.
 
@@ -431,7 +429,6 @@ Manage configuration settings.
 | `maxdiffchars` | Size budget. `aim commit` falls back to file names above this. `aim review` keeps each call or group within it and splits a larger diff by directory. `0` = no character cap | `80000` |
 | `reviewmodel` | Model for `aim review`. Empty uses `model`. `describe`, `explain`, and `ask` use `model` | _(empty)_ |
 | `maxreviewcomments` | Maximum review comments to print | `20` |
-| `maxreviewrounds` | Maximum review agent tool rounds | `10` |
 | `maxtoolresultchars` | Maximum characters returned by one review tool | `12000` |
 | `skillspaths` | Extra review agent skill directories, separated by `;`. Relative paths use the repository root | _(empty)_ |
 | `reviewconcurrency` | Groups reviewed at the same time when a diff is split | `8` |
@@ -449,7 +446,7 @@ aim config --set apikey=sk-...
 aim config --set apikey=sk-... model=gpt-4o maxdiffchars=80000
 
 # Use a separate model for review and cap the comment count
-aim config --set reviewmodel=gpt-4o maxreviewcomments=20 maxreviewrounds=10 maxtoolresultchars=12000
+aim config --set reviewmodel=gpt-4o maxreviewcomments=20 maxtoolresultchars=12000
 
 # Add skill directories for the review agent
 aim config --set skillspaths=/opt/team-skills;../shared-skills
@@ -495,7 +492,6 @@ MaxDiffChars = 80000
 [Review]
 ReviewModel =
 MaxReviewComments = 20
-MaxReviewRounds = 10
 MaxToolResultChars = 12000
 SkillsPaths =
 ReviewConcurrency = 8

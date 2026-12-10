@@ -169,7 +169,6 @@ public class SkillScriptRunnerTests
             Endpoint = "https://example.invalid/v1",
             Model = "gpt-4o",
             WorkingDirectory = repo,
-            MaxRounds = 2,
             MaxToolChars = maxChars,
             NameOnly = false,
             Progress = TextWriter.Null

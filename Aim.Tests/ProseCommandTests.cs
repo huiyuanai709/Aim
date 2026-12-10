@@ -33,7 +33,7 @@ public class ProseCommandTests
         Assert.True(ReviewCommand.TryResolveAgent(explain, out var enabled, out error), error);
         Assert.False(enabled);
 
-        var ask = root.Parse(["ask", "why is the diff annotated?", "--path", "Aim", "--path", "Aim.Tests", "--max-rounds", "4"]);
+        var ask = root.Parse(["ask", "why is the diff annotated?", "--path", "Aim", "--path", "Aim.Tests"]);
         Assert.Empty(ask.Errors);
         Assert.Equal("why is the diff annotated?", ask.CommandResult.Tokens.Single(token => token.Value.Contains("annotated")).Value);
 
@@ -71,7 +71,8 @@ public class ProseCommandTests
         var ask = new AskCommand();
         Assert.Equal(true, Assert.Single(ask.Options, option => option.Name == "--agent").GetDefaultValue());
         Assert.Contains(ask.Options, option => option.Name == "--path");
-        Assert.Contains(ask.Options, option => option.Name == "--max-rounds");
+        Assert.DoesNotContain(ask.Options, option => option.Name == "--max-rounds");
+        Assert.DoesNotContain(explain.Options, option => option.Name == "--max-rounds");
         Assert.Contains("prose", ask.Description, StringComparison.Ordinal);
 
         var apply = new ApplyCommand();
@@ -461,7 +462,6 @@ public class ProseCommandTests
                 Endpoint = "https://example.invalid/v1",
                 Model = "gpt-4o",
                 WorkingDirectory = System.IO.Path.GetTempPath(),
-                MaxRounds = 4,
                 MaxToolChars = 1000,
                 NameOnly = false,
                 Progress = TextWriter.Null,

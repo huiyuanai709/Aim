@@ -11,7 +11,6 @@ internal sealed class ReviewAgentRequest
     public required string Endpoint { get; init; }
     public required string Model { get; init; }
     public required string WorkingDirectory { get; init; }
-    public required int MaxRounds { get; init; }
     public required int MaxToolChars { get; init; }
     public required bool NameOnly { get; init; }
     public string? Revision { get; init; }
@@ -83,7 +82,8 @@ internal static class ReviewAgent
 
             if (agent.ChatClient.GetService<FunctionInvokingChatClient>() is { } invoking)
             {
-                invoking.MaximumIterationsPerRequest = request.MaxRounds;
+                // See ReviewAgentLimits.UnlimitedToolIterations. The library cannot take 0.
+                invoking.MaximumIterationsPerRequest = ReviewAgentLimits.UnlimitedToolIterations;
                 // This is the switch the function loop reads. Set it here as well as on the agent
                 // options: Aim adjusts this client after AsAIAgent builds it.
                 invoking.AllowConcurrentInvocation = true;
@@ -159,11 +159,12 @@ internal static class ReviewAgent
         {
             var session = await agent.CreateSessionAsync(cancellationToken);
             var response = await agent.RunAsync(userPrompt, session, cancellationToken: cancellationToken);
-            var emptyRecoveries = 0;
-            var jsonRecoveries = 0;
             var isComplete = request.IsComplete ?? IsReviewJson;
             var incomplete = request.IncompleteContinuation ?? ReviewPrompt.JsonContinuation;
             var emptyPrompt = request.EmptyContinuation ?? ReviewPrompt.EmptyContinuation;
+            // A tool-free assistant message ends the function loop. Keep this session until the
+            // reply is complete. A plan and an empty turn use different prompts. Neither has a
+            // retry budget. Cancellation and a timeout on this token still stop the run.
             while (true)
             {
                 var text = response.Text ?? "";
@@ -171,13 +172,9 @@ internal static class ReviewAgent
                     return text;
 
                 // A blank assistant message and a response with no message are different
-                // failures. Both can be continued on this session. Planning prose is not.
+                // failures. Both stay on this session.
                 if (TryDescribeEmpty(response, request.ContinuingStatus, out var empty))
                 {
-                    if (emptyRecoveries >= ReviewAgentLimits.MaxEmptyRecoveries)
-                        throw new ReviewModelEmptyException(empty.Error);
-
-                    emptyRecoveries++;
                     WriteEmptyStatus(request.Progress, empty.Status);
                     response = await agent.RunAsync(
                         emptyPrompt,
@@ -186,11 +183,7 @@ internal static class ReviewAgent
                     continue;
                 }
 
-                if (jsonRecoveries >= ReviewAgentLimits.MaxJsonRecoveries)
-                    return text;
-
                 // The function loop already stopped. Give the model the same thread so it can call tools and then finish.
-                jsonRecoveries++;
                 WritePlanningStatus(request.Progress, text);
                 response = await agent.RunAsync(incomplete, session, cancellationToken: cancellationToken);
             }
@@ -204,7 +197,7 @@ internal static class ReviewAgent
     private static bool IsReviewJson(string text) =>
         ReviewCommentParser.Parse(text, int.MaxValue).Success;
 
-    private readonly record struct EmptyTurn(string Error, string Status);
+    private readonly record struct EmptyTurn(string Status);
 
     private static bool TryDescribeEmpty(AgentResponse response, string continuingStatus, out EmptyTurn empty)
     {
@@ -220,9 +213,7 @@ internal static class ReviewAgent
                 return false;
         }
 
-        var error = DescribeEmpty(payload, finishReason, continuing: false, continuingStatus);
-        var status = DescribeEmpty(payload, finishReason, continuing: true, continuingStatus);
-        empty = new EmptyTurn(error, status);
+        empty = new EmptyTurn(DescribeEmpty(payload, finishReason, continuingStatus));
         return true;
     }
 
@@ -258,7 +249,7 @@ internal static class ReviewAgent
         return false;
     }
 
-    private static string DescribeEmpty(bool payload, string? finishReason, bool continuing, string continuingStatus)
+    private static string DescribeEmpty(bool payload, string? finishReason, string continuingStatus)
     {
         var text = "The model returned an empty response";
         string? note = null;
@@ -273,9 +264,7 @@ internal static class ReviewAgent
             text += " (" + note + ")";
 
         text += ".";
-        if (continuing)
-            text += continuingStatus;
-
+        text += continuingStatus;
         return text;
     }
 
@@ -297,8 +286,8 @@ internal static class ReviewAgent
 }
 
 /// <summary>
-/// The review agent kept receiving an empty model turn after the recovery cap.
-/// The message is the user-facing error, including a finish reason only when the response had one.
+/// An empty model turn reported by a caller. The agent loop does not throw this.
+/// An empty reply stays on the same session until the model returns a finished result.
 /// </summary>
 internal sealed class ReviewModelEmptyException : Exception
 {

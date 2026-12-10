@@ -216,35 +216,35 @@ public class ProseAgentRecoveryTests
     }
 
     [Fact]
-    public async Task PlanningProseUntilTheRecoveryBudgetReturnsTheLastText()
+    public async Task PlanningProsePastTheOldRecoveryBudgetStillReturnsTheExplanation()
     {
         var longPlan = "I'll inspect the changed files before explaining " + new string('x', 400);
-        var last = "I'll search for the callers before explaining " + new string('y', 2_500);
         var replies = new List<ChatMessage> { new(ChatRole.Assistant, longPlan) };
-        for (var i = 1; i < ReviewAgentLimits.MaxJsonRecoveries; i++)
+        // The previous budget stopped after three continuations and returned the last plan.
+        for (var i = 1; i <= 4; i++)
             replies.Add(new ChatMessage(ChatRole.Assistant, "I'll read the mapper before explaining."));
-        replies.Add(new ChatMessage(ChatRole.Assistant, last));
+        replies.Add(new ChatMessage(ChatRole.Assistant, Explanation));
 
         var script = new ScriptedChatClient([.. replies]);
         var progress = new StringWriter();
 
         var raw = await ReviewAgent.CompleteAsync(ExplainRequest(progress), "Explain the diff.", CancellationToken.None, script);
 
-        Assert.Equal(last, raw);
-        Assert.Equal(1 + ReviewAgentLimits.MaxJsonRecoveries, script.Requests.Count);
+        Assert.Equal(Explanation, raw);
+        Assert.Equal(replies.Count, script.Requests.Count);
         Assert.Equal(
-            ReviewAgentLimits.MaxJsonRecoveries,
+            5,
             script.Requests.Count(messages => CountText(messages, ExplainPrompt.Continuation) > 0));
         Assert.Equal(0, script.Requests.Sum(messages => CountText(messages, ExplainPrompt.EmptyContinuation)));
 
         var lines = progress.ToString().Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries);
-        Assert.Equal(ReviewAgentLimits.MaxJsonRecoveries, lines.Length);
+        Assert.Equal(5, lines.Length);
         var excerpt = lines[0]["▶ ".Length..];
         Assert.Equal(ReviewTools.MaxProgressChars, excerpt.Length);
         Assert.EndsWith("...", excerpt, StringComparison.Ordinal);
         Assert.DoesNotContain(new string('x', 200), progress.ToString(), StringComparison.Ordinal);
-        Assert.DoesNotContain("search for the callers", progress.ToString(), StringComparison.Ordinal);
         Assert.Contains("I'll read the mapper before explaining.", progress.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain(Explanation, progress.ToString(), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -283,10 +283,9 @@ public class ProseAgentRecoveryTests
             new ChatMessage(ChatRole.Assistant, Explanation));
         var progress = new StringWriter();
 
-        // One tool round, then the function loop's last call has no tools. A plan on
-        // that call is continued with a new RunAsync, so explain does not need a higher default.
+        // A tool-free plan ends that function loop. The same session continues, with no retry budget.
         var raw = await ReviewAgent.CompleteAsync(
-            ExplainRequest(progress, repo.Path, rounds: 1),
+            ExplainRequest(progress, repo.Path),
             "Explain the diff.",
             CancellationToken.None,
             script);
@@ -296,13 +295,12 @@ public class ProseAgentRecoveryTests
         Assert.Equal(1, CountText(script.Requests[2], ExplainPrompt.Continuation));
         Assert.Contains("▶ " + ReportedPlan, progress.ToString(), StringComparison.Ordinal);
         Assert.Contains("▶ file_read src/Pay.java", progress.ToString(), StringComparison.Ordinal);
-        Assert.Equal(ReviewAgentLimits.DefaultRounds, 10);
     }
 
     private static int CountText(IReadOnlyList<ChatMessage> messages, string text) =>
         messages.Count(message => (message.Text ?? "").Contains(text, StringComparison.Ordinal));
 
-    private static ReviewAgentRequest ExplainRequest(TextWriter progress, string? directory = null, int rounds = 6)
+    private static ReviewAgentRequest ExplainRequest(TextWriter progress, string? directory = null)
     {
         var completion = ExplainRunner.Completion(json: false);
         return new ReviewAgentRequest
@@ -311,7 +309,6 @@ public class ProseAgentRecoveryTests
             Endpoint = "https://example.invalid/v1",
             Model = "deepseek-flash",
             WorkingDirectory = directory ?? Path.GetTempPath(),
-            MaxRounds = rounds,
             MaxToolChars = 12_000,
             NameOnly = false,
             Progress = progress,
@@ -334,7 +331,6 @@ public class ProseAgentRecoveryTests
             Endpoint = "https://example.invalid/v1",
             Model = "deepseek-flash",
             WorkingDirectory = directory ?? Path.GetTempPath(),
-            MaxRounds = 6,
             MaxToolChars = 12_000,
             NameOnly = false,
             Progress = progress,

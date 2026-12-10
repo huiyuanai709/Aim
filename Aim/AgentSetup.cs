@@ -10,7 +10,6 @@ internal sealed class AgentSetup
     public required string ApiKey { get; init; }
     public required string Endpoint { get; init; }
     public required string Model { get; init; }
-    public required int MaxRounds { get; init; }
     public required int MaxToolChars { get; init; }
     public required TimeSpan NetworkTimeout { get; init; }
     public required int TimeoutMinutes { get; init; }
@@ -23,10 +22,8 @@ internal static class AgentSetupResolver
     public static bool TryResolve(
         ConfigManager.Config config,
         bool agentEnabled,
-        int? maxRoundsCli,
         int timeoutMinutes,
         string? workingDirectory,
-        string agentLabel,
         out AgentSetup setup,
         out string error)
     {
@@ -44,22 +41,6 @@ internal static class AgentSetupResolver
             error = "Error: No model configured. Set model.";
             return false;
         }
-
-        if (!ReviewAgentLimits.TryResolveRounds(
-                maxRoundsCli,
-                config.MaxReviewRounds,
-                agentEnabled,
-                agentLabel,
-                out var maxRounds,
-                out var roundsNote,
-                out var roundsError))
-        {
-            error = roundsError;
-            return false;
-        }
-
-        if (!string.IsNullOrEmpty(roundsNote))
-            notes.Add(roundsNote);
 
         var toolChars = ReviewAgentLimits.ResolveToolChars(config.MaxToolResultChars);
         if (agentEnabled && toolChars != config.MaxToolResultChars)
@@ -94,7 +75,6 @@ internal static class AgentSetupResolver
             ApiKey = config.ApiKey,
             Endpoint = endpoint,
             Model = model,
-            MaxRounds = maxRounds,
             MaxToolChars = toolChars,
             NetworkTimeout = networkTimeout,
             TimeoutMinutes = timeoutMinutes,
@@ -128,7 +108,6 @@ internal static class AgentSetupResolver
             Endpoint = setup.Endpoint,
             Model = setup.Model,
             WorkingDirectory = workingDirectory,
-            MaxRounds = setup.MaxRounds,
             MaxToolChars = setup.MaxToolChars,
             NameOnly = nameOnly,
             Revision = revision,

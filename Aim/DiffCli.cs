@@ -116,7 +116,6 @@ internal sealed class AgentFlagOptions
 {
     public required Option<bool> Agent { get; init; }
     public required Option<bool> NoAgent { get; init; }
-    public required Option<string?> MaxRounds { get; init; }
 
     public static AgentFlagOptions Add(Command command, string what)
     {
@@ -129,15 +128,9 @@ internal sealed class AgentFlagOptions
         {
             Description = "Turn the agent off. The model does not read files, search, or load skills. Not with --agent."
         };
-        Option<string?> maxRounds = new("--max-rounds")
-        {
-            Description = "Maximum agent tool rounds (1-40). Overrides maxreviewrounds. With --no-agent, a valid value is ignored after a note on stderr.",
-            HelpName = "n"
-        };
 
         command.Options.Add(agent);
         command.Options.Add(noAgent);
-        command.Options.Add(maxRounds);
-        return new AgentFlagOptions { Agent = agent, NoAgent = noAgent, MaxRounds = maxRounds };
+        return new AgentFlagOptions { Agent = agent, NoAgent = noAgent };
     }
 }
