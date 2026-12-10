@@ -147,14 +147,17 @@ public class ReviewAgentRecoveryTests
     }
 
     [Fact]
-    public async Task PlanningProseUntilTheRecoveryBudgetFailsWithTheJsonError()
+    public async Task PlanningProsePastTheOldRecoveryBudgetStillReturnsTheJson()
     {
+        var json = """
+            [{"path":"a.cs","start_line":2,"end_line":2,"severity":"low","category":"style","content":"The name hides which amount is refunded."}]
+            """;
         var longPlan = "I'll inspect the changed files. " + new string('x', 400);
-        var last = "Still planning and not returning review JSON. " + new string('y', 2_500);
         var replies = new List<ChatMessage> { new(ChatRole.Assistant, longPlan) };
-        for (var i = 1; i < ReviewAgentLimits.MaxJsonRecoveries; i++)
+        // The previous budget stopped after three continuations and returned the last plan.
+        for (var i = 1; i <= 4; i++)
             replies.Add(new ChatMessage(ChatRole.Assistant, $"Planning step {i} before judging the diff."));
-        replies.Add(new ChatMessage(ChatRole.Assistant, last));
+        replies.Add(new ChatMessage(ChatRole.Assistant, json));
 
         var script = new ScriptedChatClient([.. replies]);
         var progress = new StringWriter();
@@ -162,19 +165,85 @@ public class ReviewAgentRecoveryTests
         var raw = await ReviewAgent.CompleteAsync(Request(progress), UserPrompt, CancellationToken.None, script);
         var parsed = ReviewCommentParser.Parse(raw, 20);
 
-        Assert.False(parsed.Success);
-        Assert.Equal("The model did not return review comments as JSON.", parsed.Error);
-        Assert.Equal(last, raw);
-        Assert.Equal(1 + ReviewAgentLimits.MaxJsonRecoveries, script.Requests.Count);
+        Assert.True(parsed.Success, parsed.Error);
+        Assert.Equal(json, raw);
+        Assert.Equal(replies.Count, script.Requests.Count);
+        Assert.Equal(5, script.Requests.Count(messages => CountText(messages, ReviewPrompt.JsonContinuation) > 0));
 
         var lines = progress.ToString().Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries);
-        Assert.Equal(ReviewAgentLimits.MaxJsonRecoveries, lines.Length);
+        Assert.Equal(5, lines.Length);
         var excerpt = lines[0]["▶ ".Length..];
         Assert.Equal(ReviewTools.MaxProgressChars, excerpt.Length);
         Assert.EndsWith("...", excerpt, StringComparison.Ordinal);
         Assert.DoesNotContain(new string('x', 200), progress.ToString(), StringComparison.Ordinal);
-        Assert.DoesNotContain("Still planning and not returning review JSON.", progress.ToString(), StringComparison.Ordinal);
         Assert.Contains("Planning step 1 before judging the diff.", progress.ToString(), StringComparison.Ordinal);
+        Assert.Contains("Planning step 4 before judging the diff.", progress.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("which amount is refunded", progress.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task CancellationStopsAPlanningContinuation()
+    {
+        using var cts = new CancellationTokenSource();
+        var script = new ScriptedChatClient(
+            () => new ChatResponse(new ChatMessage(ChatRole.Assistant, PlanningProse)),
+            () => new ChatResponse(new ChatMessage(ChatRole.Assistant, PlanningProse)),
+            () =>
+            {
+                cts.Cancel();
+                cts.Token.ThrowIfCancellationRequested();
+                return new ChatResponse(new ChatMessage(ChatRole.Assistant, PlanningProse));
+            });
+
+        var ex = await Record.ExceptionAsync(() =>
+            ReviewAgent.CompleteAsync(Request(TextWriter.Null), UserPrompt, cts.Token, script));
+
+        Assert.IsAssignableFrom<OperationCanceledException>(ex);
+        Assert.Equal(3, script.Requests.Count);
+    }
+
+    [Fact]
+    public async Task MoreToolRoundsThanTheOldMaximumStillFinishInOneRequest()
+    {
+        using var repo = new TempRepo();
+        repo.Write("src/Pay.java", "class Pay { void notifyIcbc() {} }\n");
+        repo.Git("add", ".");
+        repo.Git("commit", "-m", "init");
+
+        const int toolRounds = 41;
+        var replies = new List<ChatMessage>();
+        for (var i = 0; i < toolRounds; i++)
+        {
+            replies.Add(new ChatMessage(ChatRole.Assistant, [new FunctionCallContent(
+                "call_" + i.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                "file_read",
+                new Dictionary<string, object?> { ["path"] = "src/Pay.java" })]));
+        }
+
+        var json = """
+            [{"path":"src/Pay.java","start_line":1,"end_line":1,"severity":"low","category":"maintainability","content":"The notify method does not check the order id."}]
+            """;
+        replies.Add(new ChatMessage(ChatRole.Assistant, json));
+        var script = new ScriptedChatClient([.. replies]);
+        var progress = new StringWriter();
+
+        var raw = await ReviewAgent.CompleteAsync(
+            Request(progress, repo.Path),
+            UserPrompt,
+            CancellationToken.None,
+            script);
+        var parsed = ReviewCommentParser.Parse(raw, 20);
+
+        Assert.True(parsed.Success, parsed.Error);
+        Assert.Equal(json, raw);
+        Assert.Equal(toolRounds + 1, script.Requests.Count);
+        Assert.Equal(0, CountAll(script, ReviewPrompt.JsonContinuation));
+        var results = script.Requests[^1]
+            .SelectMany(message => message.Contents)
+            .OfType<FunctionResultContent>()
+            .Select(result => result.Result?.ToString() ?? "");
+        Assert.Equal(toolRounds, results.Count(result => result.Contains("notifyIcbc", StringComparison.Ordinal)));
+        Assert.Contains("▶ file_read src/Pay.java", progress.ToString(), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -377,67 +446,89 @@ public class ReviewAgentRecoveryTests
     }
 
     [Fact]
-    public async Task EmptyAssistantMessagesUntilTheCapFailWithTheFinishReason()
+    public async Task EmptyAssistantMessagesPastTheOldCapStillContinue()
     {
+        var json = """
+            [{"path":"a.cs","start_line":1,"end_line":1,"severity":"low","category":"style","content":"The name hides which amount is refunded."}]
+            """;
         var empty = new ChatResponse(new ChatMessage(ChatRole.Assistant, " \n "))
         {
             FinishReason = ChatFinishReason.Length
         };
-        var replies = new Func<ChatResponse>[ReviewAgentLimits.MaxEmptyRecoveries + 1];
-        for (var i = 0; i < replies.Length; i++)
+        const int empties = 4;
+        var replies = new Func<ChatResponse>[empties + 1];
+        for (var i = 0; i < empties; i++)
             replies[i] = () => empty;
+        replies[empties] = () => new ChatResponse(new ChatMessage(ChatRole.Assistant, json));
         var script = new ScriptedChatClient(replies);
         var progress = new StringWriter();
 
-        var ex = await Assert.ThrowsAsync<ReviewModelEmptyException>(() =>
-            ReviewAgent.CompleteAsync(Request(progress), UserPrompt, CancellationToken.None, script));
+        var raw = await ReviewAgent.CompleteAsync(Request(progress), UserPrompt, CancellationToken.None, script);
+        var parsed = ReviewCommentParser.Parse(raw, 20);
 
-        Assert.Equal("The model returned an empty response (finish_reason: length).", ex.Message);
-        Assert.Equal(1 + ReviewAgentLimits.MaxEmptyRecoveries, script.Requests.Count);
+        Assert.True(parsed.Success, parsed.Error);
+        Assert.Equal(json, raw);
+        Assert.Equal(empties + 1, script.Requests.Count);
         Assert.Equal(
-            ReviewAgentLimits.MaxEmptyRecoveries,
+            empties,
             script.Requests.Count(messages => CountText(messages, ReviewPrompt.EmptyContinuation) > 0));
         Assert.Equal(0, CountAll(script, ReviewPrompt.JsonContinuation));
         var lines = progress.ToString().Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries);
-        Assert.Equal(ReviewAgentLimits.MaxEmptyRecoveries, lines.Length);
+        Assert.Equal(empties, lines.Length);
         Assert.All(lines, line => Assert.Equal(
             "▶ The model returned an empty response (finish_reason: length). Continuing the review.",
             line));
     }
 
     [Fact]
-    public async Task EmptyAssistantMessagesWithoutAFinishReasonKeepThePlainError()
+    public async Task EmptyAssistantMessagesWithoutAFinishReasonStayOnTheSession()
     {
-        var replies = new Func<ChatResponse>[ReviewAgentLimits.MaxEmptyRecoveries + 1];
-        for (var i = 0; i < replies.Length; i++)
+        var json = """
+            [{"path":"a.cs","start_line":1,"end_line":1,"severity":"low","category":"style","content":"The name hides which amount is refunded."}]
+            """;
+        const int empties = 4;
+        var replies = new Func<ChatResponse>[empties + 1];
+        for (var i = 0; i < empties; i++)
             replies[i] = () => new ChatResponse(new ChatMessage(ChatRole.Assistant, ""));
-        var script = new ScriptedChatClient(replies);
-
-        var ex = await Assert.ThrowsAsync<ReviewModelEmptyException>(() =>
-            ReviewAgent.CompleteAsync(Request(TextWriter.Null), UserPrompt, CancellationToken.None, script));
-
-        Assert.Equal("The model returned an empty response.", ex.Message);
-    }
-
-    [Fact]
-    public async Task EmptyPayloadsUntilTheCapFailWithoutInventingAFinishReason()
-    {
-        var replies = new Func<ChatResponse>[ReviewAgentLimits.MaxEmptyRecoveries + 1];
-        for (var i = 0; i < replies.Length; i++)
-            replies[i] = () => new ChatResponse();
+        replies[empties] = () => new ChatResponse(new ChatMessage(ChatRole.Assistant, json));
         var script = new ScriptedChatClient(replies);
         var progress = new StringWriter();
 
-        var ex = await Assert.ThrowsAsync<ReviewModelEmptyException>(() =>
-            ReviewAgent.CompleteAsync(Request(progress), UserPrompt, CancellationToken.None, script));
+        var raw = await ReviewAgent.CompleteAsync(Request(progress), UserPrompt, CancellationToken.None, script);
 
-        Assert.Equal("The model returned an empty response (empty payload).", ex.Message);
-        Assert.DoesNotContain("finish_reason", ex.Message, StringComparison.Ordinal);
-        Assert.Equal(1 + ReviewAgentLimits.MaxEmptyRecoveries, script.Requests.Count);
+        Assert.Equal(json, raw);
+        Assert.Equal(empties + 1, script.Requests.Count);
+        var lines = progress.ToString().Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries);
+        Assert.Equal(empties, lines.Length);
+        Assert.All(lines, line => Assert.Equal(
+            "▶ The model returned an empty response. Continuing the review.",
+            line));
+        Assert.DoesNotContain("finish_reason", progress.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task EmptyPayloadsPastTheOldCapContinueWithoutInventingAFinishReason()
+    {
+        var json = """
+            [{"path":"a.cs","start_line":1,"end_line":1,"severity":"low","category":"style","content":"The name hides which amount is refunded."}]
+            """;
+        const int empties = 4;
+        var replies = new Func<ChatResponse>[empties + 1];
+        for (var i = 0; i < empties; i++)
+            replies[i] = () => new ChatResponse();
+        replies[empties] = () => new ChatResponse(new ChatMessage(ChatRole.Assistant, json));
+        var script = new ScriptedChatClient(replies);
+        var progress = new StringWriter();
+
+        var raw = await ReviewAgent.CompleteAsync(Request(progress), UserPrompt, CancellationToken.None, script);
+
+        Assert.Equal(json, raw);
+        Assert.Equal(empties + 1, script.Requests.Count);
         Assert.Contains(
             "▶ The model returned an empty response (empty payload). Continuing the review.",
             progress.ToString(),
             StringComparison.Ordinal);
+        Assert.DoesNotContain("finish_reason", progress.ToString(), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -464,7 +555,6 @@ public class ReviewAgentRecoveryTests
         Endpoint = "https://example.invalid/v1",
         Model = "deepseek-flash",
         WorkingDirectory = directory ?? Path.GetTempPath(),
-        MaxRounds = 6,
         MaxToolChars = 12_000,
         NameOnly = false,
         Progress = progress

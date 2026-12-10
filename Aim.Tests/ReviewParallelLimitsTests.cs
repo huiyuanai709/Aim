@@ -31,7 +31,6 @@ public class ReviewParallelLimitsTests
             Endpoint = "https://example.invalid/v1",
             Model = "gpt-4o",
             WorkingDirectory = Environment.CurrentDirectory,
-            MaxRounds = 1,
             MaxToolChars = 100,
             NameOnly = false
         }.NetworkTimeout);

@@ -8,7 +8,7 @@ namespace Aim.Tests;
 public class ReviewAgentWiringTests
 {
     [Fact]
-    public void CreateRegistersTheReviewToolsAndTheRoundCap()
+    public void CreateRegistersTheReviewToolsWithoutARoundCap()
     {
         var agent = ReviewAgent.Create(new ReviewAgentRequest
         {
@@ -16,7 +16,6 @@ public class ReviewAgentWiringTests
             Endpoint = "https://example.invalid/v1",
             Model = "gpt-4o",
             WorkingDirectory = Environment.CurrentDirectory,
-            MaxRounds = 6,
             MaxToolChars = 1000,
             NameOnly = false,
             Progress = TextWriter.Null
@@ -24,7 +23,8 @@ public class ReviewAgentWiringTests
 
         var invoking = agent.ChatClient.GetService<FunctionInvokingChatClient>();
         Assert.NotNull(invoking);
-        Assert.Equal(6, invoking.MaximumIterationsPerRequest);
+        Assert.Equal(int.MaxValue, invoking.MaximumIterationsPerRequest);
+        Assert.Equal(ReviewAgentLimits.UnlimitedToolIterations, invoking.MaximumIterationsPerRequest);
         Assert.NotNull(agent.ChatClient.GetService<LeakedToolCallChatClient>());
         Assert.NotNull(agent.ChatClient.GetService<EmptyPayloadChatClient>());
         Assert.True(invoking.AllowConcurrentInvocation);
@@ -66,7 +66,6 @@ public class ReviewAgentWiringTests
                 Endpoint = "https://example.invalid/v1",
                 Model = "gpt-4o",
                 WorkingDirectory = root,
-                MaxRounds = 4,
                 MaxToolChars = 1000,
                 NameOnly = false,
                 Progress = TextWriter.Null,

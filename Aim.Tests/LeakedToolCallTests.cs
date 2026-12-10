@@ -267,7 +267,6 @@ public class LeakedToolCallAgentTests
         Endpoint = "https://example.invalid/v1",
         Model = "deepseek-flash",
         WorkingDirectory = directory,
-        MaxRounds = 6,
         MaxToolChars = 12_000,
         NameOnly = false,
         Progress = progress

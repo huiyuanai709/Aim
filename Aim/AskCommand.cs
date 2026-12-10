@@ -43,12 +43,6 @@ public sealed class AskCommand : Command
                 return 1;
             }
 
-            if (!ReviewCommand.TryParseMaxRounds(parseResult.GetValue(agent.MaxRounds), out var maxRounds, out var roundsError))
-            {
-                Console.Error.WriteLine(roundsError);
-                return 1;
-            }
-
             if (!ReviewParallelLimits.TryResolveTimeout(
                     parseResult.GetValue(timeoutOption),
                     0,
@@ -67,7 +61,6 @@ public sealed class AskCommand : Command
                 Paths = parseResult.GetValue(pathOption) ?? [],
                 Background = parseResult.GetValue(backgroundOption),
                 Agent = agentEnabled,
-                MaxRounds = maxRounds,
                 TimeoutMinutes = timeoutMinutes,
                 Config = ConfigManager.LoadConfig(),
                 WorkingDirectory = Environment.CurrentDirectory,
@@ -83,7 +76,6 @@ internal sealed class AskRun
     public IReadOnlyList<string> Paths { get; init; } = [];
     public string? Background { get; init; }
     public bool Agent { get; init; } = true;
-    public int? MaxRounds { get; init; }
     public int TimeoutMinutes { get; init; }
     public required ConfigManager.Config Config { get; init; }
     public string? WorkingDirectory { get; init; }
@@ -149,10 +141,8 @@ internal static class AskRunner
             if (!AgentSetupResolver.TryResolve(
                     run.Config,
                     run.Agent,
-                    run.MaxRounds,
                     run.TimeoutMinutes,
                     run.WorkingDirectory ?? root,
-                    "agent",
                     out var resolved,
                     out var setupError))
             {
@@ -168,7 +158,7 @@ internal static class AskRunner
         var prompt = AskPrompt.Build(question, paths, background, run.Agent);
         var model = setup?.Model ?? "model";
         run.Error.WriteLine(run.Agent
-            ? $"Answering with {model} (agent, up to {(setup?.MaxRounds ?? 0).ToString(System.Globalization.CultureInfo.InvariantCulture)} rounds)..."
+            ? $"Answering with {model} (agent)..."
             : $"Answering with {model} (no agent)...");
 
         try

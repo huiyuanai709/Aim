@@ -59,11 +59,6 @@ public class ReviewCommand : Command
         {
             Description = "Turn the review agent off. The diff is reviewed without file reads, code search, progress lines, or skills. Not with --agent."
         };
-        Option<string?> maxRoundsOption = new("--max-rounds")
-        {
-            Description = "Maximum agent tool rounds (1-40). Overrides maxreviewrounds. With --no-agent, a valid value is ignored after a note on stderr.",
-            HelpName = "n"
-        };
         Option<int?> concurrencyOption = new("--concurrency")
         {
             Description = "How many file groups to review at the same time (1-32). Default: 8, or reviewconcurrency. Used when a diff is split.",
@@ -106,7 +101,6 @@ public class ReviewCommand : Command
         Options.Add(formatOption);
         Options.Add(agentOption);
         Options.Add(noAgentOption);
-        Options.Add(maxRoundsOption);
         Options.Add(concurrencyOption);
         Options.Add(timeoutOption);
         Options.Add(budgetOption);
@@ -161,12 +155,6 @@ public class ReviewCommand : Command
                 return 1;
             }
 
-            if (!TryParseMaxRounds(parseResult.GetValue(maxRoundsOption), out var maxRoundsCli, out var maxRoundsError))
-            {
-                Console.Error.WriteLine(maxRoundsError);
-                return 1;
-            }
-
             var config = ConfigManager.LoadConfig();
             if (!ReviewParallelLimits.TryResolveConcurrency(
                     parseResult.GetValue(concurrencyOption),
@@ -194,25 +182,6 @@ public class ReviewCommand : Command
             {
                 Console.Error.WriteLine(budgetError);
                 return 1;
-            }
-
-            var maxRounds = config.MaxReviewRounds;
-            if (agentEnabled || maxRoundsCli is not null)
-            {
-                if (!ReviewAgentLimits.TryResolveRounds(
-                        maxRoundsCli,
-                        config.MaxReviewRounds,
-                        agentEnabled,
-                        out maxRounds,
-                        out var roundsNote,
-                        out var roundsError))
-                {
-                    Console.Error.WriteLine(roundsError);
-                    return 1;
-                }
-
-                if (!string.IsNullOrEmpty(roundsNote))
-                    Console.Error.WriteLine(roundsNote);
             }
 
             if (!string.IsNullOrEmpty(concurrencyNote))
@@ -505,7 +474,6 @@ public class ReviewCommand : Command
                         Endpoint = endpoint,
                         Model = model,
                         WorkingDirectory = Environment.CurrentDirectory,
-                        MaxRounds = maxRounds,
                         MaxToolChars = toolChars,
                         NameOnly = nameOnly,
                         Revision = ReviewAgentLimits.ToolRevision(target),
@@ -550,14 +518,14 @@ public class ReviewCommand : Command
                     if (agentEnabled && groups > 1)
                     {
                         Console.Error.WriteLine(
-                            $"Reviewing {description} with {model} (agent, up to {maxRounds} rounds, {groups} groups, concurrency {concurrency}, {TimeoutPhrase(timeoutMinutes)})...");
+                            $"Reviewing {description} with {model} (agent, {groups} groups, concurrency {concurrency}, {TimeoutPhrase(timeoutMinutes)})...");
                         return;
                     }
 
                     if (agentEnabled)
                     {
                         Console.Error.WriteLine(
-                            $"Reviewing {description} with {model} (agent, up to {maxRounds} rounds)...");
+                            $"Reviewing {description} with {model} (agent)...");
                         return;
                     }
 
@@ -772,23 +740,6 @@ public class ReviewCommand : Command
         timeoutMinutes > 0
             ? $"{ReviewParallelLimits.FormatMinutes(timeoutMinutes)} timeout per group"
             : "no per-group timeout";
-
-    internal static bool TryParseMaxRounds(string? text, out int? rounds, out string error)
-    {
-        rounds = null;
-        error = "";
-        if (string.IsNullOrWhiteSpace(text))
-            return true;
-
-        if (!int.TryParse(text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed))
-        {
-            error = $"Error: --max-rounds must be an integer from 1 to {ReviewAgentLimits.MaxRounds}.";
-            return false;
-        }
-
-        rounds = parsed;
-        return true;
-    }
 
     private static void WriteGitError(string diffError)
     {

@@ -19,7 +19,6 @@ public class ConfigManagerTests
             MaxDiffChars = 1234,
             ReviewModel = "gpt-review",
             MaxReviewComments = 7,
-            MaxReviewRounds = 6,
             MaxToolResultChars = 4000,
             SkillsPaths = "/opt/team-skills;../shared",
             ReviewConcurrency = 4,
@@ -41,8 +40,8 @@ public class ConfigManagerTests
             Assert.Equal(1234, loaded.MaxDiffChars);
             Assert.Equal("gpt-review", loaded.ReviewModel);
             Assert.Equal(7, loaded.MaxReviewComments);
-            Assert.Equal(6, loaded.MaxReviewRounds);
             Assert.Equal(4000, loaded.MaxToolResultChars);
+            Assert.DoesNotContain("MaxReviewRounds", ConfigManager.BuildIni(loaded), StringComparison.Ordinal);
             Assert.Equal("/opt/team-skills;../shared", loaded.SkillsPaths);
             Assert.Equal(4, loaded.ReviewConcurrency);
             Assert.Equal(9, loaded.ReviewTimeoutMinutes);
@@ -64,11 +63,35 @@ public class ConfigManagerTests
             Assert.Equal("gpt-4o", loaded.Model);
             Assert.Equal("", loaded.ReviewModel);
             Assert.Equal(20, loaded.MaxReviewComments);
-            Assert.Equal(10, loaded.MaxReviewRounds);
             Assert.Equal(12000, loaded.MaxToolResultChars);
             Assert.Equal("", loaded.SkillsPaths);
             Assert.Equal(8, loaded.ReviewConcurrency);
             Assert.Equal(0, loaded.ReviewTimeoutMinutes);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public void ALeftoverMaxReviewRoundsKeyDoesNotFailLoad()
+    {
+        var path = Path.Combine(Path.GetTempPath(), "aim-config-" + Guid.NewGuid().ToString("n") + ".ini");
+        File.WriteAllText(path, """
+            [General]
+            Model = gpt-4o
+
+            [Review]
+            MaxReviewComments = 9
+            MaxReviewRounds = 4
+            """);
+        try
+        {
+            var loaded = ConfigManager.LoadFromFile(path);
+            Assert.Equal("gpt-4o", loaded.Model);
+            Assert.Equal(9, loaded.MaxReviewComments);
+            Assert.DoesNotContain("MaxReviewRounds", ConfigManager.BuildIni(loaded), StringComparison.Ordinal);
         }
         finally
         {
@@ -99,11 +122,9 @@ public class ConfigManagerTests
         Assert.False(ConfigManager.TryApply(config, "nope", "1", out error));
         Assert.Contains("Unknown configuration key", error);
 
-        Assert.True(ConfigManager.TryApply(config, "maxreviewrounds", "8", out error), error);
-        Assert.Equal(8, config.MaxReviewRounds);
-        Assert.False(ConfigManager.TryApply(config, "maxreviewrounds", "0", out error));
-        Assert.Contains("1 to 40", error);
-        Assert.False(ConfigManager.TryApply(config, "maxreviewrounds", "41", out error));
+        Assert.False(ConfigManager.TryApply(config, "maxreviewrounds", "8", out error));
+        Assert.Contains("no longer used", error, StringComparison.Ordinal);
+        Assert.Contains("not capped", error, StringComparison.Ordinal);
 
         Assert.True(ConfigManager.TryApply(config, "maxtoolresultchars", "500", out error), error);
         Assert.Equal(500, config.MaxToolResultChars);

@@ -97,7 +97,6 @@ public class ReviewSkillPathsTests
             Endpoint = "https://example.invalid/v1",
             Model = "gpt-4o",
             WorkingDirectory = repo.Path,
-            MaxRounds = 2,
             MaxToolChars = 1000,
             NameOnly = false,
             Progress = TextWriter.Null,

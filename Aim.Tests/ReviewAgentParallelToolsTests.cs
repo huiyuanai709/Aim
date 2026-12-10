@@ -227,7 +227,6 @@ public class ReviewAgentParallelToolsTests
         Endpoint = "https://example.invalid/v1",
         Model = "gpt-4o",
         WorkingDirectory = directory,
-        MaxRounds = 4,
         MaxToolChars = 12_000,
         NameOnly = false,
         Progress = progress,

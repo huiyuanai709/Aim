@@ -134,9 +134,7 @@ public class ReviewCommandParseTests
         Assert.Contains("Turn the review agent off", noAgent.Description, StringComparison.Ordinal);
         Assert.Contains("Not with --agent", noAgent.Description, StringComparison.Ordinal);
 
-        var rounds = Assert.Single(review.Options, option => option.Name == "--max-rounds");
-        Assert.Contains("--no-agent", rounds.Description, StringComparison.Ordinal);
-        Assert.DoesNotContain("Used only with --agent", rounds.Description, StringComparison.Ordinal);
+        Assert.DoesNotContain(review.Options, option => option.Name == "--max-rounds");
 
         Assert.Contains("--no-agent", review.Description, StringComparison.Ordinal);
         Assert.Contains("review agent on", review.Description, StringComparison.Ordinal);
