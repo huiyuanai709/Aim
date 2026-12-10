@@ -39,6 +39,9 @@ internal sealed class DfaProgram : ByteProgram
     /// </summary>
     public bool LineSafe { get; }
 
+    /// <summary>The Pike VM this filter wraps. The meta engine uses it when the lazy DFA does not.</summary>
+    internal PikeProgram Pike => _inner;
+
     /// <summary>
     /// Wraps <paramref name="pike"/> when the filter is worth building. Null keeps the VM
     /// alone, which is what a literal prefix, <c>\Z</c>, or an oversized automaton needs.

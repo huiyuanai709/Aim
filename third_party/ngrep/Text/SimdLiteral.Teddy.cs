@@ -142,9 +142,14 @@ internal sealed partial class SimdLiteralScanner
                             acc = Avx512F.And(acc, looked);
                         }
 
-                        var zeroBits = Avx512BW.CompareEqual(acc, Vector512<byte>.Zero).ExtractMostSignificantBits();
+                        var bits = ~Avx512BW.CompareEqual(acc, Vector512<byte>.Zero).ExtractMostSignificantBits();
+                        if (bits == 0)
+                        {
+                            continue;
+                        }
+
                         acc.StoreUnsafe(ref MemoryMarshal.GetReference(masks));
-                        var found = ConfirmTeddy(haystack, i, ~zeroBits, masks, g * 8);
+                        var found = ConfirmTeddy(haystack, i, bits, masks, g * 8);
                         if (found >= 0 && (best < 0 || found < best))
                         {
                             best = found;
@@ -200,9 +205,14 @@ internal sealed partial class SimdLiteralScanner
                             acc = Avx2.And(acc, looked);
                         }
 
-                        var zeroBits = (uint)Avx2.MoveMask(Avx2.CompareEqual(acc, Vector256<byte>.Zero));
+                        var bits = ~(uint)Avx2.MoveMask(Avx2.CompareEqual(acc, Vector256<byte>.Zero));
+                        if (bits == 0)
+                        {
+                            continue;
+                        }
+
                         acc.StoreUnsafe(ref MemoryMarshal.GetReference(masks));
-                        var found = ConfirmTeddy(haystack, i, ~zeroBits, masks, g * 8);
+                        var found = ConfirmTeddy(haystack, i, bits, masks, g * 8);
                         if (found >= 0 && (best < 0 || found < best))
                         {
                             best = found;
@@ -258,9 +268,14 @@ internal sealed partial class SimdLiteralScanner
                             acc = Sse2.And(acc, looked);
                         }
 
-                        var zeroBits = (uint)Sse2.MoveMask(Sse2.CompareEqual(acc, Vector128<byte>.Zero));
+                        var bits = (~(uint)Sse2.MoveMask(Sse2.CompareEqual(acc, Vector128<byte>.Zero))) & 0xFFFF;
+                        if (bits == 0)
+                        {
+                            continue;
+                        }
+
                         acc.StoreUnsafe(ref MemoryMarshal.GetReference(masks));
-                        var found = ConfirmTeddy(haystack, i, (~zeroBits) & 0xFFFF, masks, g * 8);
+                        var found = ConfirmTeddy(haystack, i, bits, masks, g * 8);
                         if (found >= 0 && (best < 0 || found < best))
                         {
                             best = found;

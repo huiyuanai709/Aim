@@ -15,18 +15,20 @@ public class SearchCommandTests
     }
 
     [Fact]
-    public async Task SearchHelpDocumentsIndexAndFixedStrings()
+    public async Task SearchHelpDocumentsContentScanAndFixedStrings()
     {
         using var capture = CliCapture.Hold();
         var code = await SearchCommand.Invoke(["--help"]);
         Assert.Equal(0, code);
         var text = capture.Stdout.ToString();
-        Assert.Contains("aim search index", text, StringComparison.Ordinal);
-        Assert.Contains("aim search watch", text, StringComparison.Ordinal);
+        Assert.Contains("aim search --files", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("aim search index", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("aim search watch", text, StringComparison.Ordinal);
+        Assert.DoesNotContain(".ngrep/index", text, StringComparison.Ordinal);
         Assert.Contains("--files", text, StringComparison.Ordinal);
         Assert.Contains("--fixed-strings", text, StringComparison.Ordinal);
+        Assert.Contains("--multiline", text, StringComparison.Ordinal);
         Assert.Contains(".gitignore", text, StringComparison.Ordinal);
-        Assert.Contains(".ngrep/index", text, StringComparison.Ordinal);
         Assert.Contains("AVX2", text, StringComparison.Ordinal);
     }
 
@@ -73,34 +75,26 @@ public class SearchCommandTests
     }
 
     [Fact]
-    public async Task IndexIsUsedByALaterSearch()
+    public async Task LaterSearchSeesAFileWrittenAfterTheFirst()
     {
         using var dir = new Tree();
         dir.Write("note.txt", "indexed-phrase\n");
 
         using var capture = CliCapture.Hold();
-        var scanned = await SearchCommand.Invoke(["indexed-phrase", dir.Path, "--no-column", "--color", "never"]);
-        Assert.Equal(0, scanned);
-        Assert.Contains("no index found", capture.Stderr.ToString(), StringComparison.Ordinal);
-
-        capture.Clear();
-        var built = await SearchCommand.Invoke(["index", dir.Path, "--quiet"]);
-        Assert.Equal(0, built);
-        Assert.True(File.Exists(Path.Combine(dir.Path, ".ngrep", "index", "manifest.json")));
-
-        capture.Clear();
-        var indexed = await SearchCommand.Invoke(["indexed-phrase", dir.Path, "--no-column", "--no-heading", "--color", "never"]);
-        Assert.Equal(0, indexed);
+        var first = await SearchCommand.Invoke(["indexed-phrase", dir.Path, "--no-column", "--no-heading", "--color", "never"]);
+        Assert.Equal(0, first);
         Assert.Contains("note.txt:1:indexed-phrase", capture.Stdout.ToString(), StringComparison.Ordinal);
         Assert.DoesNotContain("no index found", capture.Stderr.ToString(), StringComparison.Ordinal);
-    }
+        Assert.False(Directory.Exists(Path.Combine(dir.Path, ".ngrep")));
 
-    [Fact]
-    public async Task IndexWithoutAPathFails()
-    {
-        using var capture = CliCapture.Hold();
-        var code = await SearchCommand.Invoke(["index"]);
-        Assert.Equal(2, code);
+        dir.Write("extra.txt", "indexed-phrase\n");
+        capture.Clear();
+        var second = await SearchCommand.Invoke(["indexed-phrase", dir.Path, "--no-column", "--no-heading", "--color", "never"]);
+        Assert.Equal(0, second);
+        var hit = capture.Stdout.ToString();
+        Assert.Contains("note.txt:1:indexed-phrase", hit, StringComparison.Ordinal);
+        Assert.Contains("extra.txt:1:indexed-phrase", hit, StringComparison.Ordinal);
+        Assert.False(Directory.Exists(Path.Combine(dir.Path, ".ngrep")));
     }
 
     private sealed class Tree : IDisposable

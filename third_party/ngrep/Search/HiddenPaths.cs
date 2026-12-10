@@ -34,31 +34,6 @@ internal static class HiddenPaths
         return false;
     }
 
-    /// <summary>
-    /// A path the user named is not hidden. Components under that prefix still are.
-    /// </summary>
-    public static bool IsHiddenBelow(string relativePath, string prefix)
-    {
-        if (prefix.Length == 0 || prefix == ".")
-        {
-            return IsHidden(relativePath);
-        }
-
-        var normalized = prefix.Replace('\\', '/').TrimEnd('/');
-        if (relativePath.Equals(normalized, StringComparison.Ordinal))
-        {
-            return false;
-        }
-
-        var head = normalized + "/";
-        if (!relativePath.StartsWith(head, StringComparison.Ordinal))
-        {
-            return IsHidden(relativePath);
-        }
-
-        return IsHidden(relativePath[head.Length..]);
-    }
-
     public static bool ContainsHardSkip(string fullPath)
     {
         var current = Path.GetFullPath(fullPath);

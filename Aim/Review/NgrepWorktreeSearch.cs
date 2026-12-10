@@ -7,7 +7,7 @@ namespace Aim;
 /// <summary>
 /// Worktree <c>code_search</c>. Fixed string, repo-relative paths, binaries skipped.
 /// Stops once <paramref name="maxLines"/> matching lines are known instead of reading
-/// the rest of the tree. Uses <c>.ngrep/index</c> when one is found and does not write an index.
+/// the rest of the tree. Reads file contents and does not build or consult an index.
 /// </summary>
 internal static class NgrepWorktreeSearch
 {

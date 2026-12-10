@@ -1,11 +1,9 @@
 using Ngrep.Ignore;
-using Ngrep.Indexing;
 
 namespace Ngrep.Search;
 
 /// <summary>
 /// Paths a content scan would open, before the NUL and size checks. <c>--files</c> prints these.
-/// The index is not consulted: a file added after <c>index</c> is still listed.
 /// </summary>
 internal static class FileList
 {
@@ -45,7 +43,7 @@ internal static class FileList
         var results = new List<string>();
         var stats = new WalkStats();
         var root = TreeWalker.CreateRoot(start, policy);
-        var options = TreeWalker.CreateOptions(root.Full, IndexPaths.DefaultFor(start), policy, includeHidden);
+        var options = TreeWalker.CreateOptions(root.Full, policy, includeHidden);
         var stack = new Stack<WalkDir>();
         stack.Push(root);
         var files = new List<WalkedFile>(32);

@@ -21,8 +21,9 @@ internal enum SimdIsa
 
 /// <summary>
 /// Multi-literal byte search. One needle uses a memmem-style compare of the
-/// first, rarest interior, and last bytes. Several needles of length at least
-/// two use a Teddy nibble fingerprint (a bit per pattern, confirmed exactly).
+/// first, rarest interior, and last bytes. Two needles of length at least two
+/// compare those leading bytes in SIMD and confirm the survivors. Larger sets
+/// use a Teddy nibble fingerprint (a bit per pattern, confirmed exactly).
 /// A SIMD compare nominates alignments; an exact compare accepts them.
 /// </summary>
 internal sealed partial class SimdLiteralScanner
@@ -54,6 +55,7 @@ internal sealed partial class SimdLiteralScanner
     private readonly byte _filter;
     private readonly byte _filterAlt;
     private readonly bool _filterFold;
+    private readonly bool _two;
     private readonly TeddyTables? _teddy;
 
     private SimdLiteralScanner(byte[][] needles, bool ignoreCase)
@@ -61,6 +63,7 @@ internal sealed partial class SimdLiteralScanner
         _ignoreCase = ignoreCase;
         _needles = needles;
         _one = null;
+        _two = false;
         _empty = false;
         foreach (var needle in needles)
         {
@@ -160,7 +163,10 @@ internal sealed partial class SimdLiteralScanner
         _offs[256] = ids.Count;
         _ids = ids.ToArray();
         _probes = probes.ToArray();
-        if (needles.Length >= 2 && _minLength >= 2)
+        // Two literals confirm from plain compares. Teddy's fingerprint is for
+        // larger sets, where a shuffle tests more patterns than a compare per needle.
+        _two = needles.Length == 2 && _minLength >= 2;
+        if (!_two && needles.Length >= 2 && _minLength >= 2)
         {
             _teddy = TeddyTables.Build(needles, ignoreCase);
         }
@@ -357,6 +363,11 @@ internal sealed partial class SimdLiteralScanner
             return IndexOfAnyScalar(haystack, 0);
         }
 
+        if (_two)
+        {
+            return SearchTwoAvx512(haystack);
+        }
+
         if (_teddy != null)
         {
             return SearchTeddyAvx512(haystack);
@@ -379,7 +390,13 @@ internal sealed partial class SimdLiteralScanner
                         acc = Avx512F.Or(acc, Avx512BW.CompareEqual(chunk, keys[p]));
                     }
 
-                    var found = ConfirmBits(haystack, i, acc.ExtractMostSignificantBits(), endsMatched: false);
+                    var bits = acc.ExtractMostSignificantBits();
+                    if (bits == 0)
+                    {
+                        continue;
+                    }
+
+                    var found = ConfirmBits(haystack, i, bits, endsMatched: false);
                     if (found >= 0)
                     {
                         return found;
@@ -476,6 +493,11 @@ internal sealed partial class SimdLiteralScanner
             return IndexOfAnyScalar(haystack, 0);
         }
 
+        if (_two)
+        {
+            return SearchTwoAvx2(haystack);
+        }
+
         if (_teddy != null)
         {
             return SearchTeddyAvx2(haystack);
@@ -498,7 +520,13 @@ internal sealed partial class SimdLiteralScanner
                         acc = Avx2.Or(acc, Avx2.CompareEqual(chunk, keys[p]));
                     }
 
-                    var found = ConfirmBits(haystack, i, (uint)Avx2.MoveMask(acc), endsMatched: false);
+                    var bits = (uint)Avx2.MoveMask(acc);
+                    if (bits == 0)
+                    {
+                        continue;
+                    }
+
+                    var found = ConfirmBits(haystack, i, bits, endsMatched: false);
                     if (found >= 0)
                     {
                         return found;
@@ -595,6 +623,11 @@ internal sealed partial class SimdLiteralScanner
             return IndexOfAnyScalar(haystack, 0);
         }
 
+        if (_two)
+        {
+            return SearchTwoSse(haystack);
+        }
+
         if (_teddy != null && Ssse3.IsSupported)
         {
             return SearchTeddySse(haystack);
@@ -617,7 +650,13 @@ internal sealed partial class SimdLiteralScanner
                         acc = Sse2.Or(acc, Sse2.CompareEqual(chunk, keys[p]));
                     }
 
-                    var found = ConfirmBits(haystack, i, (uint)Sse2.MoveMask(acc), endsMatched: false);
+                    var bits = (uint)Sse2.MoveMask(acc);
+                    if (bits == 0)
+                    {
+                        continue;
+                    }
+
+                    var found = ConfirmBits(haystack, i, bits, endsMatched: false);
                     if (found >= 0)
                     {
                         return found;
@@ -701,6 +740,11 @@ internal sealed partial class SimdLiteralScanner
 
     private int ScanManyVector128(ReadOnlySpan<byte> haystack)
     {
+        if (_two)
+        {
+            return SearchTwoVector128(haystack);
+        }
+
         if (_teddy != null && Ssse3.IsSupported)
         {
             return SearchTeddySse(haystack);
@@ -721,7 +765,13 @@ internal sealed partial class SimdLiteralScanner
                     acc = Vector128.BitwiseOr(acc, Vector128.Equals(chunk, keys[p]));
                 }
 
-                var found = ConfirmBits(haystack, i, acc.ExtractMostSignificantBits(), endsMatched: false);
+                var bits = acc.ExtractMostSignificantBits();
+                if (bits == 0)
+                {
+                    continue;
+                }
+
+                var found = ConfirmBits(haystack, i, bits, endsMatched: false);
                 if (found >= 0)
                 {
                     return found;

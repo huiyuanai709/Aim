@@ -160,7 +160,7 @@ public class ReviewToolsTests
     }
 
     [Fact]
-    public async Task WorktreeSearchUsesAnExistingIndexAndDoesNotBuildOne()
+    public void WorktreeSearchScansContentsAndDoesNotWriteAnIndex()
     {
         using var repo = new TempRepo();
         repo.Write("old.txt", "indexed-token\n");
@@ -171,22 +171,12 @@ public class ReviewToolsTests
         Assert.Contains("old.txt:1:indexed-token", tools.CodeSearch("indexed-token"));
         Assert.False(Directory.Exists(Path.Combine(repo.Path, ".ngrep")));
 
-        using (CliCapture.Hold())
-        {
-            Assert.Equal(0, await SearchCommand.Invoke(["index", repo.Path, "--quiet"]));
-        }
-
-        Assert.True(File.Exists(Path.Combine(repo.Path, ".ngrep", "index", "manifest.json")));
         repo.Write("new.txt", "indexed-token\n");
 
-        var indexed = tools.CodeSearch("indexed-token");
-        Assert.Contains("old.txt:", indexed);
-        Assert.DoesNotContain("new.txt", indexed);
-
-        Directory.Delete(Path.Combine(repo.Path, ".ngrep"), recursive: true);
         var scanned = tools.CodeSearch("indexed-token");
         Assert.Contains("old.txt:", scanned);
         Assert.Contains("new.txt:", scanned);
+        Assert.False(Directory.Exists(Path.Combine(repo.Path, ".ngrep")));
     }
 
     [Fact]
@@ -342,7 +332,7 @@ public class ReviewToolsTests
     }
 
     [Fact]
-    public async Task ConcurrentReadsSearchesAndStatusStayIntact()
+    public void ConcurrentReadsSearchesAndStatusStayIntact()
     {
         using var repo = new TempRepo();
         repo.Write("a.txt", "alpha-token\n");
@@ -388,16 +378,14 @@ public class ReviewToolsTests
 
         Assert.Empty(errors);
 
-        using (CliCapture.Hold())
-            Assert.Equal(0, await SearchCommand.Invoke(["index", repo.Path, "--quiet"]));
         repo.Write("d.txt", "alpha-token\n");
 
         Parallel.For(0, 8, _ =>
         {
-            var indexed = work.CodeSearch("alpha-token");
-            Check(indexed.Contains("a.txt:", StringComparison.Ordinal) && !indexed.Contains("d.txt", StringComparison.Ordinal), "indexed " + indexed);
+            var scanned = work.CodeSearch("alpha-token");
+            Check(scanned.Contains("a.txt:", StringComparison.Ordinal) && scanned.Contains("d.txt", StringComparison.Ordinal), "scanned " + scanned);
             var missed = work.CodeSearch("not-in-the-tree");
-            Check(missed == "No matches.", "indexed miss " + missed);
+            Check(missed == "No matches.", "scan miss " + missed);
         });
 
         Assert.Empty(errors);

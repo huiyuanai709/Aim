@@ -55,7 +55,7 @@ internal sealed class ReviewTools
             new AIFunctionFactoryOptions
             {
                 Name = "code_search",
-                Description = "Search repository files for a fixed string. Not a regular expression. A worktree search uses ngrep and honors ignore rules; an existing .ngrep/index is used, otherwise contents are scanned. A reviewed commit or range uses git grep on that revision. Optional repo-relative path. At most 80 lines.",
+                Description = "Search repository files for a fixed string. Not a regular expression. A worktree search uses ngrep, honors ignore rules, and scans file contents. A reviewed commit or range uses git grep on that revision. Optional repo-relative path. At most 80 lines.",
                 SerializerOptions = serializer
             });
         AIFunction reportProgress = AIFunctionFactory.Create(

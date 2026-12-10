@@ -7,22 +7,18 @@ internal readonly record struct BoundSearch(string[] Patterns, string[] PatternF
 
 /// <summary>
 /// <c>ngrep &lt;pattern&gt; [PATH...]</c> is rewritten to <c>search</c> unless the first positional
-/// token is <c>index</c>, <c>search</c>, or <c>watch</c>. <c>--</c> forces the search form so a
-/// pattern named <c>index</c> is not taken as a command.
+/// token is <c>search</c>. <c>--</c> forces the search form.
 /// </summary>
 internal static class SearchSyntax
 {
     private static readonly HashSet<string> Subcommands = new(StringComparer.Ordinal)
     {
-        "index",
         "search",
-        "watch",
     };
 
     private static readonly HashSet<string> ValueOptions = new(StringComparer.Ordinal)
     {
         "--format",
-        "--index",
         "-g",
         "--glob",
         "--iglob",
@@ -438,10 +434,10 @@ internal static class SearchSyntax
 
     private static readonly HashSet<string> KnownFlags = new(StringComparer.Ordinal)
     {
-        "--format", "--index", "--help", "-h", "-?", "--version",
+        "--format", "--help", "-h", "-?", "--version",
         "--ignore-case", "-i", "--smart-case", "-S", "--case-sensitive",
         "--regex", "-E", "--extended-regexp", "--fixed-strings", "-F", "--pcre", "-P",
-        "--scan", "-g", "--glob", "--iglob", "--ignore-file", "-t", "--type", "-T", "--type-not", "--type-list", "--type-add",
+        "-g", "--glob", "--iglob", "--ignore-file", "-t", "--type", "-T", "--type-not", "--type-list", "--type-add",
         "-A", "--after-context", "-B", "--before-context", "-C", "--context",
         "-m", "--max-count",
         "-e", "--regexp", "-f", "--file", "-w", "--word-regexp", "-x", "--line-regexp",
@@ -550,7 +546,7 @@ internal static class SearchSyntax
     }
 
     /// <summary>
-    /// <c>index</c>, <c>watch</c>, help, version, and <c>--no-config</c> do not read the config file.
+    /// Help, version, and <c>--no-config</c> do not read the config file.
     /// A bare <c>ngrep</c> with no arguments does not either.
     /// <c>--no-config</c> is detected here, before the file is opened. A token after <c>--</c>,
     /// or the value of another option, is not the flag.
@@ -563,12 +559,6 @@ internal static class SearchSyntax
         }
 
         if (HasNoConfig(args))
-        {
-            return true;
-        }
-
-        var commandAt = IndexOfCommand(args);
-        if (commandAt >= 0 && args[commandAt] is "index" or "watch")
         {
             return true;
         }
@@ -872,7 +862,6 @@ internal static class SearchSyntax
             "-E" or "--regex" or "--extended-regexp" => "regex",
             "-F" or "--fixed-strings" => "fixed-strings",
             "-P" or "--pcre" => "pcre",
-            "--scan" => "scan",
             "--type-list" => "type-list",
             "-w" or "--word-regexp" => "word-regexp",
             "-x" or "--line-regexp" => "line-regexp",
@@ -921,7 +910,6 @@ internal static class SearchSyntax
         key = body switch
         {
             "--format" => "format",
-            "--index" => "index",
             "--color" => "color",
             "-A" or "--after-context" => "after",
             "-B" or "--before-context" => "before",

@@ -21,7 +21,7 @@ AIM is a command-line tool that leverages AI to generate meaningful, semantic co
 - 🧩 **Apply**: `aim apply` previews `suggestion_code` and writes it after you confirm, or with `--yes`. It does not push
 - ❓ **Ask**: `aim ask` answers a question about the repo with the same file, search, and skill tools as review
 - 🪝 **Commit hook**: `aim hook install` fills an empty commit message. It skips when you already passed one
-- 🔎 **Code search**: `aim search` runs [ngrep](https://github.com/huiyuanai709/ngrep) in-process, including its SIMD scanners and `.ngrep/index`
+- 🔎 **Code search**: `aim search` runs [ngrep](https://github.com/huiyuanai709/ngrep) in-process, including its SIMD scanners
 - 🎨 **Clean Output**: Beautiful, readable console output
 
 ## 🚀 Quick Start
@@ -139,7 +139,7 @@ A comment whose point is that the change breaks a common best practice is omitte
 By default, each group gets its own agent. A one-call review still uses one agent. `--no-agent` sends the same groups without tools. The agent may call these tools before that JSON array:
 
 - `file_read` reads a repo-relative file. For `--commit` or `--first-commit`, it uses `git show` of that commit. For `--from`/`--to` or `--branch`, it uses `git show` of the head ref (`--to`, or `HEAD` for `--branch`). A staged review reads the working tree. Paths must stay inside the repository. A read returns at most 200 lines.
-- `code_search` finds a fixed string (not a shell command and not a regular expression) and returns at most 80 lines. A worktree review searches with ngrep and stops at that cap. That includes untracked files that are not ignored. If `.ngrep/index` already exists it is used; otherwise ngrep scans. Aim does not build the index for you. A `--commit` or range review (`--from`/`--to`, `--branch`) uses `git grep` on that revision, because ngrep reads the filesystem and not a historical git tree.
+- `code_search` finds a fixed string (not a shell command and not a regular expression) and returns at most 80 lines. A worktree review searches with ngrep and stops at that cap. That includes untracked files that are not ignored. ngrep reads file contents and does not use an index. A `--commit` or range review (`--from`/`--to`, `--branch`) uses `git grep` on that revision, because ngrep reads the filesystem and not a historical git tree.
 - `report_progress` prints one short status line on stderr and returns immediately. It does not submit a review comment. The agent is instructed to call it with a half-sentence of plain language for a meaningful step (reading files, searching, loading a skill, or writing the final findings). That status can share a turn with the calls it describes. It does not need a turn of its own, and it does not make the other tools wait. The wording follows the code, its comments, and the user context. A long or multiline message is collapsed to a single line and capped.
 
 When the model returns several tool calls in one response, Aim runs those calls at the same time and then continues with all of their results. The instructions tell the model to send independent `file_read`, `code_search`, and skill reads or scripts in that single turn, and to wait only when a later call needs an earlier result. This is separate from `--concurrency`, which is how many directory groups run at once. Same-turn parallelism still depends on the model emitting more than one tool call in that response. The request asks the provider to allow multiple tool calls; a provider may ignore that.
@@ -385,14 +385,12 @@ Search file contents with [ngrep](https://github.com/huiyuanai709/ngrep), linked
 
 ```bash
 aim search <pattern> [PATH...]
-aim search index <path>
-aim search watch <path>
 aim search --files [PATH...]
 ```
 
 `aim search <pattern> [PATH...]` is the same command as `aim search search`. Each path is a separate root. With no path, a terminal searches the working directory and a pipe searches stdin.
 
-Search uses `<root>/.ngrep/index` when that index covers the path. It does not create the index. `aim search index <path>` builds or updates `<path>/.ngrep/index`. A later search then skips files the trigram index can reject. `aim search watch <path>` refreshes the index as the tree changes.
+Search reads file contents. It does not build or consult an index.
 
 Ignore rules are ngrep's: `.gitignore`, `.ignore`, `.rgignore`, git `info/exclude`, and the global excludes file. `.git` and `.ngrep` stay skipped. Hidden names are skipped unless `--hidden`. A file with a NUL in the first 8 KiB is skipped unless `--binary` or `-a` / `--text`.
 
@@ -401,7 +399,6 @@ Ignore rules are ngrep's: `.gitignore`, `.ignore`, `.rgignore`, git `info/exclud
 The published binary is still one file per RID. SSE2, AVX2, and AVX-512 stay in that file and the scanner is chosen at runtime.
 
 ```bash
-aim search index .
 aim search TODO src
 aim search -F 'a.b' .
 aim search --files -g '*.cs'
@@ -510,7 +507,7 @@ AIM generates commit messages following these conventions:
 
 ## 🔧 Technology Stack
 
-- **.NET 11**: Native AOT compilation. Code search is the vendored [ngrep](https://github.com/huiyuanai709/ngrep) library (v0.20.0), SIMD scanners included
+- **.NET 11**: Native AOT compilation. Code search is the vendored [ngrep](https://github.com/huiyuanai709/ngrep) library (v0.21.0), SIMD scanners included
 - **OpenAI SDK**: Official OpenAI .NET library (v2.14.0)
 - **Microsoft Agent Framework**: `ChatClientAgent` for the `aim review`, `aim explain`, and `aim ask` tool loop (on by default; `--no-agent` turns it off), and `AgentSkillsProvider` for `SKILL.md` skills (v1.25.0). Microsoft.Extensions.AI is the chat client underneath that agent. `aim describe` is one model call, or group notes plus one document when the diff is split.
 - **System.CommandLine**: Modern command-line parsing (v2.0.12)

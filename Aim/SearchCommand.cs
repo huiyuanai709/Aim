@@ -7,7 +7,7 @@ public sealed class SearchCommand : Command
 {
     public SearchCommand() : base(
         "search",
-        "Search file contents with ngrep, in-process. `aim search <pattern> [PATH...]` uses .ngrep/index when one is found and scans otherwise. `aim search index` builds that index. `aim search --help` lists flags.")
+        "Search file contents with ngrep, in-process. `aim search <pattern> [PATH...]` scans file contents. `aim search --help` lists flags.")
     {
         // Flags are ngrep's. Program.cs forwards `aim search ...` before this parser
         // sees them, so `--fixed-strings` and the rest are not rejected as unknown options.
@@ -57,17 +57,13 @@ public sealed class SearchCommand : Command
         Usage:
           aim search <pattern> [PATH...] [search flags]
           aim search search <pattern> [PATH...] [search flags]
-          aim search index <path> [--index <dir>] [--quiet] [--format text|json|ndjson]
-          aim search watch <path> [--index <dir>] [--format text|json|ndjson]
           aim search --files [PATH...] [filters]
 
         `aim search <pattern> [PATH...]` is the same search as `aim search search`.
         Each PATH is a root. No PATH searches the working directory when stdin is a terminal,
         and searches stdin when stdin is a pipe. `-` searches stdin. `-f -` reads patterns from stdin.
 
-        An index at <root>/.ngrep/index is used when the query can use it. Search does not create one.
-        `aim search index <path>` builds or updates <path>/.ngrep/index (size, mtime, then SHA-256).
-        `aim search watch <path>` refreshes that index as files change.
+        Search reads file contents. It does not build or consult an index.
         `--files` lists paths that would be searched and does not read file contents.
 
         Ignore rules match ngrep: .gitignore, .ignore, .rgignore, git info/exclude, and the global
@@ -76,11 +72,12 @@ public sealed class SearchCommand : Command
         --binary or -a / --text. Files over 32 MiB are skipped.
 
         Search flags:
-          --index <dir>                 Index directory. Default: discover <root>/.ngrep/index
           --format text|json|ndjson|rgjson
           -F, --fixed-strings           Literal text. Mutually exclusive with -E and -P
           -E, --regex, --extended-regexp
           -P, --pcre                    Backtracking .NET regex
+          -U, --multiline               Let a regex match across lines
+          --multiline-dotall            '.' matches a newline. Implies --multiline
           -i, --ignore-case             Ordinal ignore-case
           -S, --smart-case              Ignore case only when the pattern has no uppercase letter
           --case-sensitive              Default. Wins over -i and -S
@@ -114,7 +111,7 @@ public sealed class SearchCommand : Command
           -o, --only-matching
           -r, --replace <text>          Rewrite printed matches. Does not edit files
           --files                       List files that would be searched
-          --scan                        Ignore the index and read contents
+          -0, --null                    End each printed path with NUL
           --no-ignore                   Do not apply ignore files
           --no-ignore-vcs               Do not apply .gitignore, info/exclude, or global excludes
           -u, --unrestricted            -u ignore files, -uu hidden, -uuu binary
@@ -122,7 +119,7 @@ public sealed class SearchCommand : Command
           --binary, -a, --text          Search files with a NUL in the first 8 KiB
           -L, --follow                  Follow symlinks
           -j, --threads <n>             File-read workers. Default: processor count
-          -d, --max-depth <n>
+          -d, --max-depth, --maxdepth <n>
           -s, --no-messages             Hide missing-path errors. Exit code stays 2
           --stats                       Counts on stderr
           --no-config                   Do not read NGREP_CONFIG_PATH
