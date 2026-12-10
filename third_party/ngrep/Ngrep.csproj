@@ -10,7 +10,7 @@
     <TargetFramework>net11.0</TargetFramework>
     <AssemblyName>Ngrep</AssemblyName>
     <RootNamespace>Ngrep</RootNamespace>
-    <Version>0.20.0</Version>
+    <Version>0.21.0</Version>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <LangVersion>latest</LangVersion>
@@ -18,7 +18,7 @@
     <IsPackable>false</IsPackable>
     <IsAotCompatible>true</IsAotCompatible>
     <JsonSerializerIsReflectionEnabledByDefault>false</JsonSerializerIsReflectionEnabledByDefault>
-    <Description>Vendored ngrep search library (huiyuanai709/ngrep v0.20.0). SIMD scanners included.</Description>
+    <Description>Vendored ngrep search library (huiyuanai709/ngrep v0.21.0). SIMD scanners included.</Description>
   </PropertyGroup>
 
   <ItemGroup>

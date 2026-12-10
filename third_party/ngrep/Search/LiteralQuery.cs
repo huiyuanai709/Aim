@@ -1,4 +1,3 @@
-using Ngrep.Indexing;
 using Ngrep.Text;
 
 namespace Ngrep.Search;
@@ -7,9 +6,8 @@ namespace Ngrep.Search;
 /// Required literals for a pattern, in disjunctive normal form: any clause may match,
 /// and every part inside a clause must occur. Extraction is conservative. Unsupported
 /// syntax yields null, and the caller scans every candidate.
-/// A clause can use the trigram index only when one of its parts is at least
-/// <see cref="Trigrams.Length"/> characters. Shorter parts still reject files during
-/// confirmation when they are ASCII, but they cannot drop index documents.
+/// An ASCII piece of at least two characters can reject a file or a line during the
+/// content scan. Shorter pieces and non-ASCII pieces are confirmed on the decoded text.
 /// </summary>
 internal sealed class LiteralQuery
 {
@@ -22,11 +20,13 @@ internal sealed class LiteralQuery
     private readonly SimdLiteralScanner[]? _eachSensitive;
     private readonly SimdLiteralScanner[]? _eachInsensitive;
     private readonly int[]? _orLengths;
+    private readonly SimdLiteralScanner? _suffixSensitive;
+    private readonly SimdLiteralScanner? _suffixInsensitive;
+    private readonly int _suffixLength;
 
     private LiteralQuery(Clause[] clauses)
     {
         _clauses = clauses;
-        TrigramSafe = clauses.Length > 0 && clauses.All(static clause => clause.HasTrigram);
         HasLinePrefilter = clauses.Length > 0 && clauses.All(static clause => clause.HasSelectiveAscii);
         if (TryOrNeedles(clauses, out var orNeedles))
         {
@@ -67,9 +67,9 @@ internal sealed class LiteralQuery
             _eachInsensitive = null;
             _orLengths = null;
         }
-    }
 
-    public bool TrigramSafe { get; }
+        _suffixLength = CompileSuffix(clauses, out _suffixSensitive, out _suffixInsensitive);
+    }
 
     /// <summary>
     /// Every alternative has an ASCII literal of at least two bytes, so a line
@@ -182,6 +182,101 @@ internal sealed class LiteralQuery
     }
 
     /// <summary>
+    /// Offsets of one required literal per clause, the last literal in the pattern.
+    /// False when a clause has no ASCII literal of length two or more, or the literals differ in length.
+    /// The list is sorted. A match of a suffix pattern ends at <c>offset + length</c>.
+    /// </summary>
+    public bool TrySuffixOffsets(ReadOnlySpan<byte> bytes, bool ignoreCase, List<int> offsets, out int length)
+    {
+        offsets.Clear();
+        length = 0;
+        if (_suffixLength < 2 || _suffixSensitive == null)
+        {
+            return false;
+        }
+
+        length = _suffixLength;
+        // One scanner reports matches in ascending order, and AddOffsets does not repeat an index.
+        AddOffsets(bytes, ignoreCase ? _suffixInsensitive! : _suffixSensitive, length, offsets);
+        return true;
+    }
+
+    /// <summary>
+    /// One scanner for the literals a match must end with. Zero when any clause
+    /// has no such literal, or the literals differ in length. A pure literal
+    /// alternation and a pattern such as <c>\w+Exception</c> both land here;
+    /// <c>Exception\w+</c> does not, because the match continues past the literal.
+    /// </summary>
+    private static int CompileSuffix(Clause[] clauses, out SimdLiteralScanner? sensitive, out SimdLiteralScanner? insensitive)
+    {
+        sensitive = null;
+        insensitive = null;
+        if (clauses.Length == 0)
+        {
+            return 0;
+        }
+
+        var length = -1;
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var needles = new List<byte[]>(clauses.Length);
+        foreach (var clause in clauses)
+        {
+            var suffix = clause.Suffix;
+            if (string.IsNullOrEmpty(suffix) || suffix.Length < 2 || !TryAscii(suffix, out var bytes))
+            {
+                return 0;
+            }
+
+            if (length < 0)
+            {
+                length = bytes.Length;
+            }
+            else if (length != bytes.Length)
+            {
+                return 0;
+            }
+
+            if (seen.Add(suffix))
+            {
+                needles.Add(bytes);
+            }
+        }
+
+        if (needles.Count == 0)
+        {
+            return 0;
+        }
+
+        sensitive = SimdLiteralScanner.Create(needles, ignoreCase: false);
+        insensitive = SimdLiteralScanner.Create(needles, ignoreCase: true);
+        return length;
+    }
+
+    private static void AddOffsets(ReadOnlySpan<byte> bytes, SimdLiteralScanner scanner, int length, List<int> offsets)
+    {
+        var from = 0;
+        var last = -1;
+        while (from <= bytes.Length - length)
+        {
+            var rel = scanner.IndexOfAny(bytes[from..]);
+            if (rel < 0)
+            {
+                return;
+            }
+
+            var index = from + rel;
+            if (index != last)
+            {
+                offsets.Add(index);
+                last = index;
+            }
+
+            // One byte later so a needle that overlaps itself is not skipped.
+            from = index + 1;
+        }
+    }
+
+    /// <summary>
     /// Start offsets of lines that contain the required ASCII literals. Sorted and unique.
     /// False when a clause cannot be decided from bytes alone.
     /// </summary>
@@ -277,11 +372,8 @@ internal sealed class LiteralQuery
             }
 
             var index = from + rel;
-            var line = index;
-            while (line > 0 && bytes[line - 1] != (byte)'\n')
-            {
-                line--;
-            }
+            var newline = index == 0 ? -1 : bytes[..index].LastIndexOf((byte)'\n');
+            var line = newline < 0 ? 0 : newline + 1;
 
             if (line != last)
             {
@@ -289,13 +381,13 @@ internal sealed class LiteralQuery
                 last = line;
             }
 
-            var newline = bytes[index..].IndexOf((byte)'\n');
-            if (newline < 0)
+            var nextBreak = bytes[index..].IndexOf((byte)'\n');
+            if (nextBreak < 0)
             {
                 return;
             }
 
-            from = index + newline + 1;
+            from = index + nextBreak + 1;
         }
     }
 
@@ -445,81 +537,6 @@ internal sealed class LiteralQuery
         }
 
         return all.Count == 0 ? null : new LiteralQuery(all.ToArray());
-    }
-
-    public bool TryCollectGrams(HashSet<string> grams)
-    {
-        if (!TrigramSafe)
-        {
-            return false;
-        }
-
-        foreach (var clause in _clauses)
-        {
-            foreach (var part in clause.Parts)
-            {
-                if (part.Length < Trigrams.Length)
-                {
-                    continue;
-                }
-
-                foreach (var gram in Trigrams.ForQuery(part))
-                {
-                    grams.Add(gram);
-                }
-            }
-        }
-
-        return grams.Count > 0;
-    }
-
-    public bool TrySelect(Dictionary<string, List<int>> postings, out HashSet<int> ids)
-    {
-        ids = [];
-        if (!TrigramSafe)
-        {
-            return false;
-        }
-
-        foreach (var clause in _clauses)
-        {
-            List<int>? acc = null;
-            foreach (var part in clause.Parts)
-            {
-                if (part.Length < Trigrams.Length)
-                {
-                    continue;
-                }
-
-                var hit = Intersect(postings, Trigrams.ForQuery(part));
-                if (acc == null)
-                {
-                    acc = hit;
-                }
-                else
-                {
-                    acc = IntersectSorted(acc, hit);
-                }
-
-                if (acc.Count == 0)
-                {
-                    break;
-                }
-            }
-
-            if (acc == null)
-            {
-                ids = [];
-                return false;
-            }
-
-            foreach (var id in acc)
-            {
-                ids.Add(id);
-            }
-        }
-
-        return true;
     }
 
     /// <summary>
@@ -714,40 +731,6 @@ internal sealed class LiteralQuery
         public static ByteClause AlwaysHit { get; } = new(true, []);
     }
 
-    private static List<int> Intersect(Dictionary<string, List<int>> postings, List<string> grams)
-    {
-        var seen = new HashSet<string>(StringComparer.Ordinal);
-        var ordered = new List<List<int>>(grams.Count);
-        foreach (var gram in grams)
-        {
-            if (!seen.Add(gram))
-            {
-                continue;
-            }
-
-            if (!postings.TryGetValue(gram, out var list) || list.Count == 0)
-            {
-                return [];
-            }
-
-            ordered.Add(list);
-        }
-
-        // Rarest list first so a selective gram does not hash every document id.
-        ordered.Sort(static (left, right) => left.Count.CompareTo(right.Count));
-        List<int>? acc = null;
-        foreach (var list in ordered)
-        {
-            acc = acc == null ? list : IntersectSorted(acc, list);
-            if (acc.Count == 0)
-            {
-                return acc;
-            }
-        }
-
-        return acc ?? [];
-    }
-
     private static Clause[]? Extract(string pattern)
     {
         var parser = new Parser(pattern);
@@ -840,22 +823,6 @@ internal sealed class LiteralQuery
 
         /// <summary>Exact text the match ends with, when the next literal can be glued on. Null when a gap or any-char sits at the end.</summary>
         public string? Suffix { get; }
-
-        public bool HasTrigram
-        {
-            get
-            {
-                foreach (var part in Parts)
-                {
-                    if (part.Length >= Trigrams.Length)
-                    {
-                        return true;
-                    }
-                }
-
-                return false;
-            }
-        }
 
         /// <summary>An ASCII piece of at least two characters can reject a line on its own.</summary>
         public bool HasSelectiveAscii

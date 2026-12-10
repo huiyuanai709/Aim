@@ -21,11 +21,10 @@ internal readonly struct WalkDir
 
 internal readonly struct WalkOptions
 {
-    public WalkOptions(IgnorePolicy policy, bool includeHidden, string? indexRelative, int? maxDepth = null, bool followSymlinks = false)
+    public WalkOptions(IgnorePolicy policy, bool includeHidden, int? maxDepth = null, bool followSymlinks = false)
     {
         Policy = policy;
         IncludeHidden = includeHidden;
-        IndexRelative = indexRelative;
         MaxDepth = maxDepth;
         FollowSymlinks = followSymlinks;
     }
@@ -33,8 +32,6 @@ internal readonly struct WalkOptions
     public IgnorePolicy Policy { get; }
 
     public bool IncludeHidden { get; }
-
-    public string? IndexRelative { get; }
 
     /// <summary>
     /// Ripgrep <c>-d</c>. Null walks without a cap. 0 is the start path and does not list a directory.
@@ -213,7 +210,6 @@ internal static class TreeWalker
 
     public static IEnumerable<WalkedFile> Enumerate(
         string walkRoot,
-        string? indexDirectory,
         WalkStats stats,
         IgnorePolicy? policy = null,
         bool includeHidden = false,
@@ -222,7 +218,7 @@ internal static class TreeWalker
     {
         var chosen = policy ?? IgnorePolicy.All;
         var root = CreateRoot(walkRoot, chosen);
-        var options = new WalkOptions(chosen, includeHidden, IndexRelative(root.Full, indexDirectory), maxDepth, followSymlinks);
+        var options = new WalkOptions(chosen, includeHidden, maxDepth, followSymlinks);
         root = Start(root, options);
         var stack = new Stack<WalkDir>();
         stack.Push(root);
@@ -244,8 +240,8 @@ internal static class TreeWalker
         }
     }
 
-    public static WalkOptions CreateOptions(string walkRootFull, string? indexDirectory, IgnorePolicy policy, bool includeHidden, int? maxDepth = null, bool followSymlinks = false) =>
-        new(policy, includeHidden, IndexRelative(walkRootFull, indexDirectory), maxDepth, followSymlinks);
+    public static WalkOptions CreateOptions(string walkRootFull, IgnorePolicy policy, bool includeHidden, int? maxDepth = null, bool followSymlinks = false) =>
+        new(policy, includeHidden, maxDepth, followSymlinks);
 
     /// <summary>
     /// Records the walk root's canonical path when symlinks are followed.
@@ -287,79 +283,6 @@ internal static class TreeWalker
             Ignores = ignores,
             Depth = 0,
         };
-    }
-
-    /// <summary>
-    /// Every ignore frame a walk of <paramref name="walkRoot"/> would apply, parents before children.
-    /// Sibling rules are on the same stack and do not match each other's paths.
-    /// Used to drop index hits that <c>--ignore-file</c> excludes without reading file contents.
-    /// </summary>
-    public static IgnoreStack LoadStack(string walkRoot, IgnorePolicy policy, bool includeHidden)
-    {
-        var root = CreateRoot(walkRoot, policy);
-        var options = CreateOptions(root.Full, indexDirectory: null, policy, includeHidden);
-        var merged = root.Ignores;
-        var pending = new Stack<WalkDir>();
-        pending.Push(root);
-        var stats = new WalkStats();
-        while (pending.Count > 0)
-        {
-            var dir = pending.Pop();
-            var sink = new ListSink();
-            if (!DirectoryEntries.TryList(dir.Full, ref sink, default))
-            {
-                continue;
-            }
-
-            var entries = sink.Entries;
-            if (entries == null || entries.Count == 0)
-            {
-                continue;
-            }
-
-            entries.Sort(static (left, right) => string.CompareOrdinal(left.Name, right.Name));
-            if (policy.Vcs || policy.Custom)
-            {
-                merged = AddListedIgnoreFiles(merged, dir, entries, policy, stats);
-            }
-
-            for (var i = entries.Count - 1; i >= 0; i--)
-            {
-                var entry = entries[i];
-                if (entry.Kind != DirentKind.Directory)
-                {
-                    continue;
-                }
-
-                var name = entry.Name;
-                var childWalk = JoinRelative(dir.WalkRelative, name);
-                if (name is ".git" or ".ngrep" || IsIndexPath(childWalk, options.IndexRelative))
-                {
-                    continue;
-                }
-
-                if (!includeHidden && IsHiddenEntry(name, entry.Hidden))
-                {
-                    continue;
-                }
-
-                var scopeRelative = JoinRelative(dir.ScopeRelative, name);
-                if (merged.IsIgnored(scopeRelative, true, checkParents: false))
-                {
-                    continue;
-                }
-
-                pending.Push(new WalkDir
-                {
-                    Full = Path.Join(dir.Full, name),
-                    WalkRelative = childWalk,
-                    ScopeRelative = scopeRelative,
-                    Ignores = merged,
-                });
-            }
-        }
-
-        return merged;
     }
 
     /// <summary>Path of <paramref name="walkRelative"/> relative to the git root that owns <paramref name="walkRoot"/>.</summary>
@@ -449,9 +372,9 @@ internal static class TreeWalker
             }
 
             var childWalk = JoinRelative(dir.WalkRelative, name);
-            // .git, .ngrep, and the index directory stay skipped even when their names are links.
+            // .git and .ngrep stay skipped even when their names are links.
             if ((kind is DirentKind.Directory or DirentKind.Symlink)
-                && (name is ".git" or ".ngrep" || IsIndexPath(childWalk, options.IndexRelative)))
+                && name is ".git" or ".ngrep")
             {
                 continue;
             }
@@ -742,34 +665,6 @@ internal static class TreeWalker
     {
         var rel = Path.GetRelativePath(scopeRoot, walkRoot).Replace('\\', '/');
         return rel == "." ? "" : rel;
-    }
-
-    private static string? IndexRelative(string walkRoot, string? indexDirectory)
-    {
-        if (string.IsNullOrEmpty(indexDirectory))
-        {
-            return ".ngrep/index";
-        }
-
-        var full = Path.GetFullPath(indexDirectory);
-        var rel = Path.GetRelativePath(walkRoot, full).Replace('\\', '/');
-        if (rel.StartsWith("..", StringComparison.Ordinal) || Path.IsPathRooted(rel))
-        {
-            return null;
-        }
-
-        return rel == "." ? "" : rel;
-    }
-
-    private static bool IsIndexPath(string walkRelative, string? indexRelative)
-    {
-        if (string.IsNullOrEmpty(indexRelative))
-        {
-            return false;
-        }
-
-        return walkRelative.Equals(indexRelative, StringComparison.Ordinal)
-            || walkRelative.StartsWith(indexRelative + "/", StringComparison.Ordinal);
     }
 
     private struct ListSink : IDirentSink

@@ -2561,6 +2561,49 @@ internal sealed class PikeProgram : ByteProgram
         }
     }
 
+    internal Inst[] Instructions => _insts;
+
+    internal int AnchoredStart => _anchored;
+
+    internal int UnanchoredStart => _unanchored;
+
+    /// <summary>Leftmost-first match at or after <paramref name="from"/> on the full haystack.</summary>
+    internal bool TryFind(ReadOnlySpan<byte> text, int from, out int start, out int length)
+    {
+        var count = _insts.Length;
+        if (count <= 256)
+        {
+            Span<int> seen = stackalloc int[count];
+            Span<Thread> left = stackalloc Thread[count];
+            Span<Thread> right = stackalloc Thread[count];
+            seen.Clear();
+            return Next(text, from, _unanchored, seen, left, right, out start, out length);
+        }
+
+        var seenRent = System.Buffers.ArrayPool<int>.Shared.Rent(count);
+        var leftRent = System.Buffers.ArrayPool<Thread>.Shared.Rent(count);
+        var rightRent = System.Buffers.ArrayPool<Thread>.Shared.Rent(count);
+        try
+        {
+            Array.Clear(seenRent, 0, count);
+            return Next(
+                text,
+                from,
+                _unanchored,
+                seenRent.AsSpan(0, count),
+                leftRent.AsSpan(0, count),
+                rightRent.AsSpan(0, count),
+                out start,
+                out length);
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<int>.Shared.Return(seenRent);
+            System.Buffers.ArrayPool<Thread>.Shared.Return(leftRent);
+            System.Buffers.ArrayPool<Thread>.Shared.Return(rightRent);
+        }
+    }
+
     public override bool PrefersLiteralPrefilter => true;
 
     /// <summary>

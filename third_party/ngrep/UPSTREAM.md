@@ -4,15 +4,15 @@ Vendored from [huiyuanai709/ngrep](https://github.com/huiyuanai709/ngrep).
 
 | | |
 |---|---|
-| Version | 0.20.0 |
-| Commit | `ca2ccc6ea046520c5de6574d4d343132cfb432ac` |
-| Date | 2026-11-21 |
+| Version | 0.21.0 |
+| Commit | `7fb75f4cf4870205839a99a3a5e6ad8036b42372` |
+| Date | 2026-12-10 |
 | Tree | `src/Ngrep` copied to this directory |
 
 Copyright (c) huiyuanai709.
 
 The upstream commit did not include a LICENSE file. These sources are vendored
-so Aim can run ngrep's search, index, ignore rules, and SIMD scanners in-process.
+so Aim can run ngrep's search, ignore rules, and SIMD scanners in-process.
 Aim does not shell out to an `ngrep` binary.
 
 ## What Aim changed

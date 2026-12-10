@@ -176,49 +176,109 @@ internal static class TextLayout
         string? path,
         int? line,
         int? column,
-        bool nullPath)
+        bool nullPath,
+        ReadOnlySpan<byte> pathBytes = default)
     {
+        // One span for the whole record. A search prints tens of thousands of rows, and a
+        // GetSpan per field was most of the time after the bytes were already in hand.
+        var newline = Environment.NewLine;
+        Span<byte> lineDigits = stackalloc byte[11];
+        Span<byte> columnDigits = stackalloc byte[11];
+        var lineLen = line is int lineValue ? FormatDigits(lineDigits, lineValue) : 0;
+        var columnLen = column is int columnValue ? FormatDigits(columnDigits, columnValue) : 0;
+        var pathLen = path == null ? 0 : pathBytes.Length == path.Length ? pathBytes.Length : path.Length;
+        var size = body.Length + newline.Length + pathLen + lineLen + columnLen + 3;
+        var span = sink.GetSpan(size);
+        var n = 0;
         var pending = false;
         var afterPath = false;
-
-        void Break()
-        {
-            if (!pending)
-            {
-                return;
-            }
-
-            Append(sink, afterPath && nullPath ? "\0" : ":");
-            pending = false;
-            afterPath = false;
-        }
-
         if (path != null)
         {
-            Append(sink, path);
+            if (pathBytes.Length == path.Length)
+            {
+                pathBytes.CopyTo(span[n..]);
+                n += pathBytes.Length;
+            }
+            else
+            {
+                for (var i = 0; i < path.Length; i++)
+                {
+                    span[n++] = (byte)path[i];
+                }
+            }
+
             pending = true;
             afterPath = true;
         }
 
         if (line != null)
         {
-            Break();
-            Append(sink, line.Value.ToString(CultureInfo.InvariantCulture));
+            if (pending)
+            {
+                span[n++] = (byte)(afterPath && nullPath ? '\0' : ':');
+                pending = false;
+                afterPath = false;
+            }
+
+            lineDigits[..lineLen].CopyTo(span[n..]);
+            n += lineLen;
             pending = true;
         }
 
         if (column != null)
         {
-            Break();
-            Append(sink, column.Value.ToString(CultureInfo.InvariantCulture));
+            if (pending)
+            {
+                span[n++] = (byte)(afterPath && nullPath ? '\0' : ':');
+                pending = false;
+                afterPath = false;
+            }
+
+            columnDigits[..columnLen].CopyTo(span[n..]);
+            n += columnLen;
             pending = true;
         }
 
-        Break();
-        var span = sink.GetSpan(body.Length);
-        body.CopyTo(span);
-        sink.Advance(body.Length);
-        Append(sink, Environment.NewLine);
+        if (pending)
+        {
+            span[n++] = (byte)(afterPath && nullPath ? '\0' : ':');
+        }
+
+        body.CopyTo(span[n..]);
+        n += body.Length;
+        for (var i = 0; i < newline.Length; i++)
+        {
+            span[n++] = (byte)newline[i];
+        }
+
+        sink.Advance(n);
+    }
+
+    private static int FormatDigits(Span<byte> digits, int value)
+    {
+        var count = 0;
+        var remaining = value;
+        if (remaining < 0)
+        {
+            digits[count++] = (byte)'-';
+            remaining = -remaining;
+        }
+
+        Span<byte> reversed = stackalloc byte[10];
+        var width = 0;
+        do
+        {
+            reversed[width++] = (byte)('0' + (remaining % 10));
+            remaining /= 10;
+        }
+        while (remaining > 0);
+
+        for (var i = width - 1; i >= 0; i--)
+        {
+            digits[count++] = reversed[i];
+        }
+
+        return count;
     }
 
     private static void Append(System.Buffers.IBufferWriter<byte> sink, string text)

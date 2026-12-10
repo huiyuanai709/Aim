@@ -45,16 +45,6 @@ internal static partial class MachineOutput
 
         public void File(SearchBatch batch)
         {
-            if (batch.PrefilterMiss)
-            {
-                if (_presentation.Report == ReportMode.FilesWithoutMatch)
-                {
-                    Without(batch.Path);
-                }
-
-                return;
-            }
-
             if (!batch.Examined)
             {
                 return;
@@ -133,6 +123,16 @@ internal static partial class MachineOutput
             WriteMatchFile(batch.Matches);
         }
 
+        /// <summary>
+        /// Pushes buffered text. A directory search batches raw rows across files; the next root
+        /// has to start after that buffer so path order stays the order the roots were searched.
+        /// </summary>
+        public void FlushBuffered()
+        {
+            FlushRaw();
+            FlushSink();
+        }
+
         public void Complete(SearchOutcome outcome)
         {
             if (_held != null)
@@ -140,6 +140,8 @@ internal static partial class MachineOutput
                 WriteMatchFile(_held);
                 _held = null;
             }
+
+            FlushBuffered();
 
             switch (_presentation.Report)
             {
@@ -452,6 +454,17 @@ internal static partial class MachineOutput
             var includePath = _presentation.WithFilename && !_useHeading;
             var shownPath = includePath ? path : null;
             var bytes = body.AsSpan();
+            // The path is the same on every row of this file. Encode it once.
+            byte[]? pathBytes = null;
+            if (shownPath != null)
+            {
+                pathBytes = new byte[shownPath.Length];
+                for (var i = 0; i < shownPath.Length; i++)
+                {
+                    pathBytes[i] = (byte)shownPath[i];
+                }
+            }
+
             foreach (var row in rows)
             {
                 TextLayout.WriteRawRecord(
@@ -460,14 +473,13 @@ internal static partial class MachineOutput
                     shownPath,
                     _presentation.LineNumbers ? row.Line : null,
                     _presentation.Column ? row.Column : null,
-                    _presentation.NullPaths);
+                    _presentation.NullPaths,
+                    pathBytes ?? ReadOnlySpan<byte>.Empty);
                 if (_flushEachLine || _raw.WrittenCount >= RawFlush)
                 {
                     FlushRaw();
                 }
             }
-
-            FlushRaw();
         }
 
         private void FlushRaw()
@@ -489,6 +501,7 @@ internal static partial class MachineOutput
             }
 
             // The heading is written directly, so buffered records must land first.
+            FlushRaw();
             FlushSink();
             if (_headingStarted)
             {

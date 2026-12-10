@@ -277,7 +277,7 @@ internal static class TextFiles
     /// Synchronous twin of <see cref="ReadAsync(string, ReadStop?, CancellationToken, int, bool)"/>,
     /// used by search workers. They already own a pool thread, so a blocking read costs one
     /// syscall instead of a dispatch and a continuation, which is most of the per-file
-    /// overhead on a tree of small files. The indexer and stdin keep the async form.
+    /// overhead on a tree of small files. Stdin keeps the async form.
     /// </summary>
     public static PooledBytes Read(string path, ReadStop? stop, bool searchBinary, CancellationToken cancellation, int initialBuffer = 128 * 1024)
     {

@@ -223,6 +223,114 @@ internal static class ByteConfirm
         return true;
     }
 
+    /// <summary>
+    /// Counts distinct matching lines for a literal <c>-c</c> without building a row per line.
+    /// False when the plan is not a literal, or a word boundary beside non-ASCII text needs
+    /// the string engine.
+    /// </summary>
+    public static bool TryCountLines(ReadOnlySpan<byte> span, MatchPlan plan, out int lines)
+    {
+        lines = 0;
+        if (!plan.CountLinesOnly || !CanHandle(plan) || plan.WantsContext)
+        {
+            return false;
+        }
+
+        span = span[TextFiles.Utf8BomLength(span)..];
+        var ascii = Ascii.IsValid(span);
+        if (plan.Word && !ascii)
+        {
+            return false;
+        }
+
+        if (!ascii && !System.Text.Unicode.Utf8.IsValid(span))
+        {
+            return false;
+        }
+
+        if (!plan.Literals!.TryAsciiOr(plan.IgnoreCase, out var any, out var each, out var lengths))
+        {
+            return false;
+        }
+
+        var limit = plan.MaxCount ?? int.MaxValue;
+        if (limit <= 0 || span.Length == 0 || lengths.Length == 0)
+        {
+            return true;
+        }
+
+        lines = plan.Word
+            ? CountWordLines(span, any, each, lengths, limit)
+            : CountLines(any, span, limit);
+        return true;
+    }
+
+    private static int CountLines(SimdLiteralScanner scanner, ReadOnlySpan<byte> span, int limit)
+    {
+        var from = 0;
+        var lines = 0;
+        while (from < span.Length && lines < limit)
+        {
+            var rel = scanner.IndexOfAny(span[from..]);
+            if (rel < 0)
+            {
+                return lines;
+            }
+
+            var index = from + rel;
+            lines++;
+            var newline = span[index..].IndexOf((byte)'\n');
+            if (newline < 0)
+            {
+                return lines;
+            }
+
+            from = index + newline + 1;
+        }
+
+        return lines;
+    }
+
+    private static int CountWordLines(
+        ReadOnlySpan<byte> span,
+        SimdLiteralScanner any,
+        SimdLiteralScanner[]? each,
+        int[] lengths,
+        int limit)
+    {
+        var from = 0;
+        var lines = 0;
+        while (from < span.Length && lines < limit)
+        {
+            var best = -1;
+            for (var n = 0; n < lengths.Length; n++)
+            {
+                var scanner = each == null ? any : each[n];
+                var index = Find(scanner, span, from, lengths[n], word: true);
+                if (index >= 0 && (best < 0 || index < best))
+                {
+                    best = index;
+                }
+            }
+
+            if (best < 0)
+            {
+                return lines;
+            }
+
+            lines++;
+            var newline = span[best..].IndexOf((byte)'\n');
+            if (newline < 0)
+            {
+                return lines;
+            }
+
+            from = best + newline + 1;
+        }
+
+        return lines;
+    }
+
     private static bool HasHit(ReadOnlySpan<byte> span, MatchPlan plan)
     {
         plan.Literals!.TryAsciiOr(plan.IgnoreCase, out var any, out var each, out var lengths);

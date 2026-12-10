@@ -1,12 +1,9 @@
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
-using Ngrep.Indexing;
 using Ngrep.Search;
 
 namespace Ngrep.Output;
-
-internal readonly record struct WatchEvent(string Event, IndexResult Result);
 
 internal readonly record struct SearchPresentation(
     ReportMode Report,
@@ -86,59 +83,6 @@ internal static partial class MachineOutput
         Console.Error.WriteLine("elapsed ms: " + outcome.ElapsedMilliseconds.ToString(culture));
     }
 
-    public static void WriteIndex(IndexResult result, OutputFormat format)
-    {
-        RejectRgJson(format);
-        if (format == OutputFormat.Text)
-        {
-            Console.WriteLine($"root {result.Root}");
-            Console.WriteLine($"index {result.IndexPath}");
-            Console.WriteLine($"documents {result.Documents}");
-            Console.WriteLine($"added {result.Added}");
-            Console.WriteLine($"updated {result.Updated}");
-            Console.WriteLine($"unchanged {result.Unchanged}");
-            Console.WriteLine($"removed {result.Removed}");
-            Console.WriteLine($"skippedIgnored {result.SkippedIgnored}");
-            Console.WriteLine($"skippedBinary {result.SkippedBinary}");
-            Console.WriteLine($"skippedTooLarge {result.SkippedTooLarge}");
-            Console.WriteLine($"skippedUnreadable {result.SkippedUnreadable}");
-            Console.Out.Flush();
-            return;
-        }
-
-        Console.WriteLine(IndexJson(result));
-        Console.Out.Flush();
-    }
-
-    public static void WriteWatch(WatchEvent watch, OutputFormat format)
-    {
-        RejectRgJson(format);
-        if (format == OutputFormat.Text)
-        {
-            if (watch.Event == "ready")
-            {
-                Console.WriteLine($"watching {watch.Result.Root}");
-                Console.WriteLine($"index {watch.Result.IndexPath}");
-            }
-
-            Console.WriteLine(
-                $"{watch.Event} documents={watch.Result.Documents} added={watch.Result.Added} updated={watch.Result.Updated} unchanged={watch.Result.Unchanged} removed={watch.Result.Removed}");
-            Console.Out.Flush();
-            return;
-        }
-
-        Console.WriteLine(WatchJson(watch));
-        Console.Out.Flush();
-    }
-
-    public static void Note(string? note)
-    {
-        if (!string.IsNullOrEmpty(note))
-        {
-            Console.Error.WriteLine(note);
-        }
-    }
-
     public static string MatchJson(SearchMatch match)
     {
         using var stream = new MemoryStream();
@@ -201,14 +145,6 @@ internal static partial class MachineOutput
         }
 
         writer.WriteEndArray();
-    }
-
-    private static void RejectRgJson(OutputFormat format)
-    {
-        if (format == OutputFormat.RgJson)
-        {
-            throw new ArgumentException("--format rgjson is only supported for search.");
-        }
     }
 
     private static void WriteText(IReadOnlyList<SearchMatch> matches, SearchPresentation presentation)
@@ -847,50 +783,5 @@ internal static partial class MachineOutput
         }
 
         return matchLine;
-    }
-
-    private static string IndexJson(IndexResult result)
-    {
-        using var stream = new MemoryStream();
-        using (var writer = new Utf8JsonWriter(stream, JsonOptions))
-        {
-            writer.WriteStartObject();
-            writer.WriteString("command", "index");
-            writer.WriteString("root", result.Root);
-            writer.WriteString("indexPath", result.IndexPath);
-            writer.WriteNumber("formatVersion", IndexPaths.FormatVersion);
-            writer.WriteNumber("documents", result.Documents);
-            writer.WriteNumber("added", result.Added);
-            writer.WriteNumber("updated", result.Updated);
-            writer.WriteNumber("unchanged", result.Unchanged);
-            writer.WriteNumber("removed", result.Removed);
-            writer.WriteNumber("skippedIgnored", result.SkippedIgnored);
-            writer.WriteNumber("skippedBinary", result.SkippedBinary);
-            writer.WriteNumber("skippedTooLarge", result.SkippedTooLarge);
-            writer.WriteNumber("skippedUnreadable", result.SkippedUnreadable);
-            writer.WriteEndObject();
-        }
-
-        return Encoding.UTF8.GetString(stream.ToArray());
-    }
-
-    private static string WatchJson(WatchEvent watch)
-    {
-        using var stream = new MemoryStream();
-        using (var writer = new Utf8JsonWriter(stream, JsonOptions))
-        {
-            writer.WriteStartObject();
-            writer.WriteString("event", watch.Event);
-            writer.WriteString("root", watch.Result.Root);
-            writer.WriteString("indexPath", watch.Result.IndexPath);
-            writer.WriteNumber("documents", watch.Result.Documents);
-            writer.WriteNumber("added", watch.Result.Added);
-            writer.WriteNumber("updated", watch.Result.Updated);
-            writer.WriteNumber("unchanged", watch.Result.Unchanged);
-            writer.WriteNumber("removed", watch.Result.Removed);
-            writer.WriteEndObject();
-        }
-
-        return Encoding.UTF8.GetString(stream.ToArray());
     }
 }

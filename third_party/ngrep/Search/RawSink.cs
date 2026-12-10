@@ -22,6 +22,34 @@ internal sealed class RawSink
         Body = null;
     }
 
+    /// <summary>
+    /// One sink per worker thread. The printed body is a copy from <see cref="Complete"/>,
+    /// and <see cref="CopyRows"/> snapshots the row list, so the next file can reuse the buffer.
+    /// </summary>
+    public static RawSink Rent()
+    {
+        var sink = _rented;
+        if (sink == null)
+        {
+            sink = new RawSink();
+            _rented = sink;
+            return sink;
+        }
+
+        sink.Clear();
+        return sink;
+    }
+
+    public List<RawLine> CopyRows()
+    {
+        var copy = new List<RawLine>(Rows.Count);
+        copy.AddRange(Rows);
+        return copy;
+    }
+
+    [ThreadStatic]
+    private static RawSink? _rented;
+
     public void Add(ReadOnlySpan<byte> line, int lineNumber, int column)
     {
         var offset = Buffer.WrittenCount;

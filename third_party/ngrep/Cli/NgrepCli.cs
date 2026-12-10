@@ -2,11 +2,9 @@ using System.CommandLine;
 using System.CommandLine.Parsing;
 using System.Text;
 using Ngrep.Ignore;
-using Ngrep.Indexing;
 using Ngrep.Output;
 using Ngrep.Search;
 using Ngrep.Text;
-using Ngrep.Watch;
 
 namespace Ngrep.Cli;
 
@@ -78,11 +76,6 @@ internal static class NgrepCli
         };
         format.AcceptOnlyFromAmong("text", "json", "ndjson", "rgjson");
 
-        var index = new Option<string>("--index")
-        {
-            Description = "Index directory. Defaults to <root>/.ngrep/index. Search walks parents to find .ngrep/index when omitted.",
-            Recursive = true,
-        };
         var noConfig = new Option<bool>("--no-config")
         {
             Description = "Never read configuration files. When this flag is present, NGREP_CONFIG_PATH is not opened and flags in that file are not applied. Recognized before the file is loaded, wherever it appears before --. The value of another option is not this flag. A --no-config line inside the config file does not skip that file. RIPGREP_CONFIG_PATH is not read either way.",
@@ -92,33 +85,13 @@ internal static class NgrepCli
         var root = new RootCommand(
             "Search a tree, or stdin when the path is '-' or omitted and stdin is not a terminal. " +
             "`ngrep <pattern> [PATH...]` is the same as `ngrep search`. " +
-            "Uses an index when one is found; otherwise scans file contents. " +
+            "Search walks the tree, honors ignore rules, and scans file contents. " +
             "Each PATH is a separate root. No PATH searches `.` when stdin is a terminal. " +
             "`-f -` reads patterns from stdin and does not search that stream. " +
             "NGREP_CONFIG_PATH, when set, prepends search arguments from that file (one argument per line). " +
             "--no-config skips that file.");
         root.Options.Add(format);
-        root.Options.Add(index);
         root.Options.Add(noConfig);
-
-        var indexPath = new Argument<string>("path")
-        {
-            Description = "Directory to index.",
-        };
-        var indexQuiet = new Option<bool>("--quiet", "-q")
-        {
-            Description = "Silence index progress on stderr. The stdout summary is unchanged. Search -q is a different flag and suppresses match output.",
-        };
-        var indexCommand = new Command("index", "Walk a tree and build or update the inverted index.");
-        indexCommand.Arguments.Add(indexPath);
-        indexCommand.Options.Add(indexQuiet);
-        indexCommand.SetAction(result =>
-        {
-            var path = result.GetRequiredValue(indexPath);
-            var built = Indexer.Build(path, result.GetValue(index), showProgress: !result.GetValue(indexQuiet));
-            MachineOutput.WriteIndex(built, OutputFormats.Parse(result.GetValue(format)));
-            return ExitCodes.Success;
-        });
 
         var positionals = new Argument<string[]>("pattern")
         {
@@ -139,7 +112,7 @@ internal static class NgrepCli
         };
         var regex = new Option<bool>("--regex", "-E", "--extended-regexp")
         {
-            Description = "Treat patterns as .NET regular expressions (the default). Not POSIX BRE or ERE, and not ripgrep's -E encoding flag. -E and --extended-regexp select this default explicitly. The engine is non-backtracking and linear. Required literals are trigram-filtered when extraction is safe.",
+            Description = "Treat patterns as .NET regular expressions (the default). Not POSIX BRE or ERE, and not ripgrep's -E encoding flag. -E and --extended-regexp select this default explicitly. The engine is non-backtracking and linear. Required ASCII literals narrow candidate lines when extraction is safe.",
         };
         var fixedStrings = new Option<bool>("--fixed-strings", "-F")
         {
@@ -148,10 +121,6 @@ internal static class NgrepCli
         var pcre = new Option<bool>("--pcre", "-P")
         {
             Description = "Backtracking .NET regex interpreter. Supports backreferences, lookaround, and atomic groups. The default engine is non-backtracking and linear. Mutually exclusive with -F.",
-        };
-        var scan = new Option<bool>("--scan")
-        {
-            Description = "Ignore any on-disk index and scan file contents.",
         };
         var glob = new Option<string[]>("-g", "--glob")
         {
@@ -227,23 +196,23 @@ internal static class NgrepCli
         };
         var noIgnore = new Option<bool>("--no-ignore")
         {
-            Description = "Do not respect ignore files (.gitignore, .ignore, .rgignore, git info/exclude, or the global excludes file). --ignore-file still applies. Globs still filter. .git and .ngrep stay skipped. Scans, because the index omits ignored files.",
+            Description = "Do not respect ignore files (.gitignore, .ignore, .rgignore, git info/exclude, or the global excludes file). --ignore-file still applies. Globs still filter. .git and .ngrep stay skipped.",
         };
         var noIgnoreVcs = new Option<bool>("--no-ignore-vcs")
         {
-            Description = "Do not respect version-control ignore rules (.gitignore, git info/exclude, and the global excludes file). .ignore, .rgignore, and --ignore-file still apply. Scans instead of using the index.",
+            Description = "Do not respect version-control ignore rules (.gitignore, git info/exclude, and the global excludes file). .ignore, .rgignore, and --ignore-file still apply.",
         };
         var unrestricted = new Option<bool>("--unrestricted", "-u")
         {
-            Description = "Reduce filtering, like ripgrep. Repeat up to three times (-uu, -uuu, or separate -u flags). -u is --no-ignore (every ignore file, including .ignore and .rgignore), -uu also passes --hidden, and -uuu also passes --binary. A fourth -u exits 2. .git, .ngrep, the index directory, and symlinks stay skipped.",
+            Description = "Reduce filtering, like ripgrep. Repeat up to three times (-uu, -uuu, or separate -u flags). -u is --no-ignore (every ignore file, including .ignore and .rgignore), -uu also passes --hidden, and -uuu also passes --binary. A fourth -u exits 2. .git, .ngrep, and symlinks stay skipped.",
         };
         var binary = new Option<bool>("--binary")
         {
-            Description = "Search files with a NUL byte in the first 8 KiB and print matching lines. Those files are skipped otherwise. Ripgrep's --binary prints \"binary file matches\" instead of the line; this flag prints the line. -a/--text is the same search. Forces a content scan, because the index omits binary files. Files over 32 MiB stay skipped.",
+            Description = "Search files with a NUL byte in the first 8 KiB and print matching lines. Those files are skipped otherwise. Ripgrep's --binary prints \"binary file matches\" instead of the line; this flag prints the line. -a/--text is the same search. Files over 32 MiB stay skipped.",
         };
         var text = new Option<bool>("--text", "-a")
         {
-            Description = "Search binary files as if they were text and print matching lines, like ripgrep -a/--text. A NUL in the first 8 KiB does not skip the file. Stdin is included. --binary is the same search. Forces a content scan. Files over 32 MiB stay skipped.",
+            Description = "Search binary files as if they were text and print matching lines, like ripgrep -a/--text. A NUL in the first 8 KiB does not skip the file. Stdin is included. --binary is the same search. Files over 32 MiB stay skipped.",
         };
         var threads = new Option<int>("-j", "--threads")
         {
@@ -251,7 +220,7 @@ internal static class NgrepCli
         };
         var listFiles = new Option<bool>("--files")
         {
-            Description = "List files that would be searched, one relative path per line, and do not search. No pattern. Respects ignore files, hidden names, globs, and types. Exit 0 if any path is listed, 1 if none, and 2 on error. Does not read file contents, so binary files and files over 32 MiB are listed. Does not use the index. --format is ignored. -0 / --null prints each path followed by NUL. -q prints nothing and keeps that exit code.",
+            Description = "List files that would be searched, one relative path per line, and do not search. No pattern. Respects ignore files, hidden names, globs, and types. Exit 0 if any path is listed, 1 if none, and 2 on error. Does not read file contents, so binary files and files over 32 MiB are listed. --format is ignored. -0 / --null prints each path followed by NUL. -q prints nothing and keeps that exit code.",
         };
         var filesWith = new Option<bool>("--files-with-matches", "-l")
         {
@@ -267,7 +236,7 @@ internal static class NgrepCli
         };
         var quiet = new Option<bool>("--quiet", "-q", "--silent")
         {
-            Description = "Print no match report on stdout. Exit 0 if any line matches, 1 if none, and 2 on error. Mutually exclusive with -c, -l, and --files-without-match. Does not hide the stderr scan note.",
+            Description = "Print no match report on stdout. Exit 0 if any line matches, 1 if none, and 2 on error. Mutually exclusive with -c, -l, and --files-without-match.",
         };
         var lineNumber = new Option<bool>("--line-number", "-n")
         {
@@ -307,11 +276,11 @@ internal static class NgrepCli
         };
         var hidden = new Option<bool>("--hidden")
         {
-            Description = "Search hidden files and directories. A name starting with '.' is hidden. On Windows and macOS the hidden attribute counts too. .git, .ngrep, and the index directory stay skipped. Symlinks stay skipped unless -L/--follow.",
+            Description = "Search hidden files and directories. A name starting with '.' is hidden. On Windows and macOS the hidden attribute counts too. .git and .ngrep stay skipped. Symlinks stay skipped unless -L/--follow.",
         };
         var follow = new Option<bool>("--follow", "-L")
         {
-            Description = "Follow symbolic links to files and directories. Off by default. A directory link whose target is already an ancestor is skipped, so a cycle stops. .git, .ngrep, and the index directory stay skipped. Scans, because the index does not follow links.",
+            Description = "Follow symbolic links to files and directories. Off by default. A directory link whose target is already an ancestor is skipped, so a cycle stops. .git and .ngrep stay skipped.",
         };
         var color = new Option<string>("--color")
         {
@@ -354,7 +323,7 @@ internal static class NgrepCli
 
         var searchCommand = new Command(
             "search",
-            "Query the index, or scan contents when no index covers the path. Patterns are .NET regular expressions unless -F. " +
+            "Walk each path and scan file contents. Patterns are .NET regular expressions unless -F. " +
             "Each PATH is a root. A path of '-' searches stdin. With no path, a non-terminal stdin is searched instead of the working directory. -f - still means patterns from stdin. " +
             "NGREP_CONFIG_PATH prepends search arguments from that file. --no-config skips that file.");
         searchCommand.Arguments.Add(positionals);
@@ -364,7 +333,6 @@ internal static class NgrepCli
         searchCommand.Options.Add(regex);
         searchCommand.Options.Add(pcre);
         searchCommand.Options.Add(fixedStrings);
-        searchCommand.Options.Add(scan);
         searchCommand.Options.Add(glob);
         searchCommand.Options.Add(iglob);
         searchCommand.Options.Add(ignoreFile);
@@ -443,10 +411,8 @@ internal static class NgrepCli
                 return await ExecuteSearch(
                     result,
                     format,
-                    index,
                     regex,
                     pcre,
-                    scan,
                     glob,
                     iglob,
                     ignoreFile,
@@ -508,49 +474,15 @@ internal static class NgrepCli
             }
         });
 
-        var watchPath = new Argument<string>("path")
-        {
-            Description = "Directory to watch. Changes trigger an incremental reindex.",
-        };
-        var watchCommand = new Command("watch", "Watch a tree and incrementally refresh the index.");
-        watchCommand.Arguments.Add(watchPath);
-        watchCommand.SetAction(result =>
-        {
-            using var cts = new CancellationTokenSource();
-            void Cancel(object? _, ConsoleCancelEventArgs e)
-            {
-                e.Cancel = true;
-                cts.Cancel();
-            }
-
-            Console.CancelKeyPress += Cancel;
-            try
-            {
-                return WatchCommand.Run(
-                    result.GetRequiredValue(watchPath),
-                    result.GetValue(index),
-                    OutputFormats.Parse(result.GetValue(format)),
-                    cts.Token);
-            }
-            finally
-            {
-                Console.CancelKeyPress -= Cancel;
-            }
-        });
-
-        root.Subcommands.Add(indexCommand);
         root.Subcommands.Add(searchCommand);
-        root.Subcommands.Add(watchCommand);
         return root;
     }
 
     private static async Task<int> ExecuteSearch(
         System.CommandLine.ParseResult result,
         Option<string> format,
-        Option<string> index,
         Option<bool> regex,
         Option<bool> pcre,
-        Option<bool> scan,
         Option<string[]> glob,
         Option<string[]> iglob,
         Option<string[]> ignoreFile,
@@ -726,16 +658,6 @@ internal static class NgrepCli
             && report == ReportMode.Matches
             && !suppressHeading
             && forceHeading;
-        var noted = new HashSet<string>(StringComparer.Ordinal);
-        void EmitNote(string? note)
-        {
-            if (string.IsNullOrEmpty(note) || !noted.Add(note))
-            {
-                return;
-            }
-
-            MachineOutput.Note(note);
-        }
 
         MachineOutput.MatchStream? stream = null;
         SearchEvents? events = null;
@@ -747,7 +669,6 @@ internal static class NgrepCli
                 autoHeading);
             events = new SearchEvents
             {
-                Note = EmitNote,
                 Batch = stream.File,
             };
         }
@@ -778,13 +699,11 @@ internal static class NgrepCli
                     Path = stdinRoot ? StandardInput.DisplayPath : root,
                     DisplayRoot = stdinRoot ? null : Searcher.MultiRootDisplay(root, multiple),
                     SearchStdin = stdinRoot,
-                    IndexDirectory = result.GetValue(index),
                     IgnoreCase = casing.IgnoreCase,
                     PatternIgnoreCase = casing.PerPattern,
                     // -E/--regex is an alias of this default. -F opts out. -P keeps regex and switches engines.
                     Regex = !result.GetValue(fixedStrings),
                     Backtracking = result.GetValue(pcre),
-                    ForceScan = result.GetValue(scan),
                     WordRegexp = result.GetValue(word),
                     InvertMatch = result.GetValue(invert),
                     LineRegexp = result.GetValue(lineRegexp),
@@ -817,7 +736,9 @@ internal static class NgrepCli
                     Events = events,
                 });
                 parts.Add(part);
-                EmitNote(part.Note);
+                // This root's rows are buffered with the previous files. Flush before the next
+                // root writes, or a later immediate line can pass the buffered one.
+                stream?.FlushBuffered();
                 if (report == ReportMode.Quiet && !wantStats && part.MatchCount > 0)
                 {
                     break;
@@ -850,7 +771,6 @@ internal static class NgrepCli
                 && report == ReportMode.Matches
                 && !suppressHeading
                 && (forceHeading || (TextColor.IsTerminal() && outcome.FilesSearched > 1));
-            MachineOutput.Note(outcome.Note);
             MachineOutput.WriteMatches(
                 outcome.Matches,
                 parsedFormat,
@@ -883,8 +803,6 @@ internal static class NgrepCli
         var matches = 0;
         var without = 0;
         var workers = 1;
-        var usedIndex = parts.Count > 0;
-        var prefilter = false;
         foreach (var part in parts)
         {
             searched += part.FilesSearched;
@@ -896,23 +814,11 @@ internal static class NgrepCli
             {
                 workers = part.Workers;
             }
-
-            if (!part.UsedIndex)
-            {
-                usedIndex = false;
-            }
-
-            if (part.UsedTrigramPrefilter)
-            {
-                prefilter = true;
-            }
         }
 
         return new SearchOutcome
         {
             Matches = [],
-            UsedIndex = usedIndex,
-            UsedTrigramPrefilter = prefilter,
             Confirmation = workers > 1 ? "parallel" : "sequential",
             Workers = workers,
             FilesSearched = searched,
