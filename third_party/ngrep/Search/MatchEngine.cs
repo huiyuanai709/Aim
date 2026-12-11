@@ -361,9 +361,14 @@ internal sealed class MatchPlan
         // One pattern, one row per line: walk the matches forward and copy each line once.
         if (raw != null && plan.OneRowPerLine && !plan.Word && plan.Metas.Length == 1)
         {
-            var found = MetaFound();
-            plan.Metas[0].Collect(bytes, plan.CrossesLines, stopAtFirst: false, found);
-            WriteRawLines(bytes, found, raw, plan.MaxCount);
+            var rowLimit = plan.MaxCount ?? int.MaxValue;
+            if (!plan.Metas[0].TryWriteRaw(bytes, plan.CrossesLines, raw, rowLimit))
+            {
+                var found = MetaFound();
+                plan.Metas[0].Collect(bytes, plan.CrossesLines, stopAtFirst: false, found);
+                WriteRawLines(bytes, found, raw, plan.MaxCount);
+            }
+
             matched = raw.Rows.Count > 0;
             return true;
         }
@@ -372,7 +377,22 @@ internal sealed class MatchPlan
         if (plan.CountLinesOnly)
         {
             var limit = plan.MaxCount ?? int.MaxValue;
-            countedLines = limit <= 0 ? 0 : CountMetaLines(bytes, plan, limit);
+            if (limit <= 0)
+            {
+                countedLines = 0;
+                matched = false;
+                return true;
+            }
+
+            if (!plan.Word && plan.Metas.Length == 1
+                && plan.Metas[0].TryCountLines(bytes, plan.CrossesLines, limit, out var fastLines))
+            {
+                countedLines = fastLines;
+                matched = fastLines > 0;
+                return true;
+            }
+
+            countedLines = CountMetaLines(bytes, plan, limit);
             matched = countedLines > 0;
             return true;
         }
@@ -682,6 +702,13 @@ internal sealed class MatchPlan
         }
 
         bytes = bytes[TextFiles.Utf8BomLength(bytes)..];
+        foreach (var program in plan.BytePrograms)
+        {
+            if (program.AsciiOnly && !Ascii.IsValid(bytes))
+            {
+                return false;
+            }
+        }
 
         // The VM cannot produce spans cheaply, so the decoded engine confirms the file. The
         // DFA in front of it still settles a miss without a decode, but only ASCII bytes are
