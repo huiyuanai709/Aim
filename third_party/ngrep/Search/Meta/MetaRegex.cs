@@ -29,7 +29,7 @@ internal sealed class MetaRegex
 
     public static MetaRegex Wrap(ByteProgram program, string pattern, bool ignoreCase)
     {
-        ByteProgram? fast = program is LiteralProgram or LiteralAltProgram or ClassRunProgram or SequenceProgram
+        ByteProgram? fast = program is LiteralProgram or LiteralAltProgram or ClassRunProgram or SequenceProgram or ClassBoundaryProgram
             ? program
             : null;
         PikeProgram? pike = null;
@@ -55,6 +55,28 @@ internal sealed class MetaRegex
             && !CanCrossLine(pike)
             && !HasAbsoluteAnchor(pike);
         return new MetaRegex(fast, dfa, pike, literals, ignoreCase, lineWindow);
+    }
+
+    public bool TryCountLines(ReadOnlySpan<byte> text, bool allowNewline, int limit, out int lines)
+    {
+        if (_fast is ClassBoundaryProgram boundary)
+        {
+            lines = boundary.CountLines(text, allowNewline, limit);
+            return true;
+        }
+
+        lines = 0;
+        return false;
+    }
+
+    public bool TryWriteRaw(ReadOnlySpan<byte> text, bool allowNewline, RawSink raw, int limit)
+    {
+        if (_fast is ClassBoundaryProgram boundary)
+        {
+            return boundary.TryWriteRaw(text, allowNewline, raw, limit);
+        }
+
+        return false;
     }
 
     public void Collect(ReadOnlySpan<byte> text, bool allowNewline, bool stopAtFirst, List<ByteMatch> hits)

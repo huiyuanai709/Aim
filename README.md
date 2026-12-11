@@ -507,7 +507,7 @@ AIM generates commit messages following these conventions:
 
 ## 🔧 Technology Stack
 
-- **.NET 11**: Native AOT compilation. Code search is the vendored [ngrep](https://github.com/huiyuanai709/ngrep) library (v0.21.0), SIMD scanners included
+- **.NET 11**: Native AOT compilation. Code search is the vendored [ngrep](https://github.com/huiyuanai709/ngrep) library (v0.22.0), SIMD scanners included
 - **OpenAI SDK**: Official OpenAI .NET library (v2.14.0)
 - **Microsoft Agent Framework**: `ChatClientAgent` for the `aim review`, `aim explain`, and `aim ask` tool loop (on by default; `--no-agent` turns it off), and `AgentSkillsProvider` for `SKILL.md` skills (v1.25.0). Microsoft.Extensions.AI is the chat client underneath that agent. `aim describe` is one model call, or group notes plus one document when the diff is split.
 - **System.CommandLine**: Modern command-line parsing (v2.0.12)

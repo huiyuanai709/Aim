@@ -10,7 +10,8 @@ namespace Ngrep.Search;
 /// <summary>
 /// Linear byte matcher for the ASCII subset of .NET regex.
 /// A Thompson NFA is searched with a Pike VM (one pass, no backtracking).
-/// Literal prefixes, literal alternations, and single-class runs skip the VM.
+/// Literal prefixes, literal alternations, single-class runs, and a boundary
+/// between two disjoint class runs skip the VM.
 /// Spans follow <see cref="System.Text.RegularExpressions.RegexOptions.NonBacktracking"/>
 /// on ASCII text. Patterns this compiler does not recognize return false so the
 /// caller can run that engine instead.
@@ -60,6 +61,11 @@ internal static class ByteAutomaton
         }
 
         if (TrySequence(ast, options.IgnoreCase, out program))
+        {
+            return true;
+        }
+
+        if (TryClassBoundary(ast, out program))
         {
             return true;
         }
@@ -222,6 +228,47 @@ internal static class ByteAutomaton
         }
 
         program = new SequenceProgram(atoms.ToArray(), ignoreCase);
+        return true;
+    }
+
+    /// <summary>
+    /// Two quantified classes with no literal between them. The classes have to be
+    /// disjoint and each has to match at least once, so every match contains exactly
+    /// one byte of the first class followed by a byte of the second. A lazy second
+    /// quantifier whose minimum and maximum differ would end inside the second run;
+    /// that stays on the Pike VM. A lazy first quantifier does not: the second class
+    /// cannot match a byte of the first, so only one length reaches the boundary.
+    /// </summary>
+    private static bool TryClassBoundary(Re ast, out ByteProgram program)
+    {
+        program = null!;
+        if (ast is not ReCat cat || cat.Parts.Length != 2)
+        {
+            return false;
+        }
+
+        if (!TryClassQuant(cat.Parts[0], out var a0, out var a1, out var a2, out var a3, out var nl1, out var min1, out var max1, out _)
+            || !TryClassQuant(cat.Parts[1], out var b0, out var b1, out var b2, out var b3, out var nl2, out var min2, out var max2, out var lazy2))
+        {
+            return false;
+        }
+
+        if (min1 < 1 || min2 < 1 || (lazy2 && max2 != min2))
+        {
+            return false;
+        }
+
+        if (((a0 & b0) | (a1 & b1) | (a2 & b2) | (a3 & b3)) != 0)
+        {
+            return false;
+        }
+
+        if ((a0 | a1 | a2 | a3) == 0 || (b0 | b1 | b2 | b3) == 0)
+        {
+            return false;
+        }
+
+        program = new ClassBoundaryProgram(a0, a1, a2, a3, nl1, min1, max1, b0, b1, b2, b3, nl2, min2, max2);
         return true;
     }
 
@@ -1376,6 +1423,13 @@ internal abstract class ByteProgram
     /// to pay for and the VM can stop early.
     /// </summary>
     public virtual bool PrefersDecoded => false;
+
+    /// <summary>
+    /// True when the program's classes are ASCII byte classes and must not run on
+    /// UTF-8 text. The meta engine already requires ASCII; this keeps the automaton
+    /// fallback on the decoded engine for a non-ASCII file.
+    /// </summary>
+    public virtual bool AsciiOnly => false;
 
     public abstract void Collect(ReadOnlySpan<byte> text, bool allowNewline, bool stopAtFirst, List<ByteMatch> hits);
 
