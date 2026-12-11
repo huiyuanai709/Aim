@@ -4,8 +4,8 @@ Vendored from [huiyuanai709/ngrep](https://github.com/huiyuanai709/ngrep).
 
 | | |
 |---|---|
-| Version | 0.22.0 |
-| Commit | `29f0d11bc0c6dc08cab91c12e4ba7b43bbe572d9` |
+| Version | 0.23.0 |
+| Commit | `73e20c17e359b027eb4c101c2b38ea2115e7c2e8` |
 | Date | 2026-12-11 |
 | Tree | `src/Ngrep` copied to this directory |
 

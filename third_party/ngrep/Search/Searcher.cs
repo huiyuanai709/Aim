@@ -143,6 +143,12 @@ internal sealed class SearchQuery
     public CancellationToken CancellationToken { get; init; }
 
     /// <summary>
+    /// When false, a file with nothing to print is not handed to <see cref="SearchEvents"/>.
+    /// Terminal auto-heading and <c>--files-without-match</c> still need every examined file.
+    /// </summary>
+    public bool EmitEmptyFiles { get; init; } = true;
+
+    /// <summary>
     /// False when the selected report never prints a line, so a match can skip the line
     /// text. Set by the CLI from the report and the output format.
     /// </summary>
@@ -396,7 +402,8 @@ internal static class Searcher
                 degree,
                 cancellation,
                 (file, local, token) => TryCollectAsync(Show(file), plan, local, stats, filesWithoutMatch: null, tally, token),
-                (file, matches, result) => stream.Accept(new EmitJob(Show(file)), matches, result));
+                (file, matches, result) => stream.Accept(new EmitJob(Show(file)), matches, result),
+                query.EmitEmptyFiles);
             return new ScanResult([], degree, null, stream);
         }
 

@@ -55,6 +55,13 @@ internal sealed partial class SimdLiteralScanner
     private readonly byte _filter;
     private readonly byte _filterAlt;
     private readonly bool _filterFold;
+
+    /// <summary>
+    /// The filter byte is common enough that a second probe rejects more than it costs.
+    /// Rare filters stay on one compare so a miss does not pay for a byte that almost never hits.
+    /// </summary>
+    private readonly bool _dense;
+
     private readonly bool _two;
     private readonly TeddyTables? _teddy;
 
@@ -83,6 +90,7 @@ internal sealed partial class SimdLiteralScanner
             _k128 = [];
             _k256 = [];
             _k512 = [];
+            _dense = false;
             return;
         }
 
@@ -173,11 +181,16 @@ internal sealed partial class SimdLiteralScanner
 
         if (_one != null)
         {
+            // Rank 12 and up is a common source byte (letters, digits, punctuation).
+            // Below that the single rarest byte already rejects the block.
+            _dense = Rank(_filter) >= 12;
             _k128 = [];
             _k256 = [];
             _k512 = [];
             return;
         }
+
+        _dense = false;
 
         _k128 = new Vector128<byte>[_probes.Length];
         _k256 = new Vector256<byte>[_probes.Length];
@@ -545,75 +558,240 @@ internal sealed partial class SimdLiteralScanner
             return IndexOfAnyScalar(haystack, 0);
         }
 
-        var needle = _one!;
-        var len = needle.Length;
+        var len = _one!.Length;
         var lastVec = haystack.Length - len - 15;
         ref var origin = ref MemoryMarshal.GetReference(haystack);
         fixed (byte* basePtr = &origin)
         {
-            var first = Vector128.Create(_first);
-            var firstAlt = Vector128.Create(_firstAlt);
-            var last = Vector128.Create(_last);
-            var lastAlt = Vector128.Create(_lastAlt);
-            var rare = Vector128.Create(_rare);
-            var rareAlt = Vector128.Create(_rareAlt);
-            var filter = Vector128.Create(_filter);
-            var filterAlt = Vector128.Create(_filterAlt);
-            var filterAt = _filterAt;
             var i = 0;
             if (lastVec >= 0)
             {
-                for (; i <= lastVec; i += 16)
+                var found = _dense
+                    ? ScanOneSse2Dense(haystack, basePtr, lastVec, ref i)
+                    : ScanOneSse2Rare(haystack, basePtr, lastVec, ref i);
+                if (found >= 0)
                 {
-                    var primary = Sse2.LoadVector128(basePtr + i + filterAt);
-                    var pm = Sse2.CompareEqual(primary, filter);
-                    if (_ignoreCase && _filterFold)
-                    {
-                        pm = Sse2.Or(pm, Sse2.CompareEqual(primary, filterAlt));
-                    }
-
-                    if ((uint)Sse2.MoveMask(pm) == 0)
-                    {
-                        continue;
-                    }
-
-                    var head = Sse2.LoadVector128(basePtr + i);
-                    var tail = Sse2.LoadVector128(basePtr + i + len - 1);
-                    var hm = Sse2.CompareEqual(head, first);
-                    if (_ignoreCase && _firstFold)
-                    {
-                        hm = Sse2.Or(hm, Sse2.CompareEqual(head, firstAlt));
-                    }
-
-                    var tm = Sse2.CompareEqual(tail, last);
-                    if (_ignoreCase && _lastFold)
-                    {
-                        tm = Sse2.Or(tm, Sse2.CompareEqual(tail, lastAlt));
-                    }
-
-                    var mask = Sse2.And(hm, tm);
-                    if (_useRare)
-                    {
-                        var mid = Sse2.LoadVector128(basePtr + i + _rareAt);
-                        var rm = Sse2.CompareEqual(mid, rare);
-                        if (_ignoreCase && _rareFold)
-                        {
-                            rm = Sse2.Or(rm, Sse2.CompareEqual(mid, rareAlt));
-                        }
-
-                        mask = Sse2.And(mask, rm);
-                    }
-
-                    var found = ConfirmBits(haystack, i, (uint)Sse2.MoveMask(mask), endsMatched: true);
-                    if (found >= 0)
-                    {
-                        return found;
-                    }
+                    return found;
                 }
             }
 
             return IndexOfAnyScalar(haystack, i);
         }
+    }
+
+    /// <summary>
+    /// One compare of the rare byte, 64 bytes at a time. A block that misses never
+    /// loads the other probe bytes. Four independent compares keep the SSE2 ports busy.
+    /// </summary>
+    private unsafe int ScanOneSse2Rare(ReadOnlySpan<byte> haystack, byte* basePtr, int lastVec, ref int i)
+    {
+        var filterAt = _filterAt;
+        var fold = _ignoreCase && _filterFold;
+        var filter = Vector128.Create(fold ? (byte)(_filter | 0x20) : _filter);
+        var bit20 = Vector128.Create((byte)0x20);
+        var unroll = lastVec - 48;
+        for (; i <= unroll; i += 64)
+        {
+            var m0 = ProbeMask128(basePtr + i + filterAt, filter, bit20, fold);
+            var m1 = ProbeMask128(basePtr + i + 16 + filterAt, filter, bit20, fold);
+            var m2 = ProbeMask128(basePtr + i + 32 + filterAt, filter, bit20, fold);
+            var m3 = ProbeMask128(basePtr + i + 48 + filterAt, filter, bit20, fold);
+            if ((m0 | m1 | m2 | m3) == 0)
+            {
+                continue;
+            }
+
+            if (m0 != 0 && ConfirmOneSse2(haystack, basePtr, i) is var h0 and >= 0)
+            {
+                return h0;
+            }
+
+            if (m1 != 0 && ConfirmOneSse2(haystack, basePtr, i + 16) is var h1 and >= 0)
+            {
+                return h1;
+            }
+
+            if (m2 != 0 && ConfirmOneSse2(haystack, basePtr, i + 32) is var h2 and >= 0)
+            {
+                return h2;
+            }
+
+            if (m3 != 0 && ConfirmOneSse2(haystack, basePtr, i + 48) is var h3 and >= 0)
+            {
+                return h3;
+            }
+        }
+
+        for (; i <= lastVec; i += 16)
+        {
+            if (ProbeMask128(basePtr + i + filterAt, filter, bit20, fold) == 0)
+            {
+                continue;
+            }
+
+            var found = ConfirmOneSse2(haystack, basePtr, i);
+            if (found >= 0)
+            {
+                return found;
+            }
+        }
+
+        return -1;
+    }
+
+    /// <summary>
+    /// Common filter bytes (letters in source). First and last are compared in the
+    /// same block so a frequent letter does not fall into the scalar confirm.
+    /// </summary>
+    private unsafe int ScanOneSse2Dense(ReadOnlySpan<byte> haystack, byte* basePtr, int lastVec, ref int i)
+    {
+        var len = _one!.Length;
+        var foldFilter = _ignoreCase && _filterFold;
+        var foldFirst = _ignoreCase && _firstFold;
+        var foldLast = _ignoreCase && _lastFold;
+        var foldRare = _ignoreCase && _rareFold;
+        var filter = Vector128.Create(foldFilter ? (byte)(_filter | 0x20) : _filter);
+        var first = Vector128.Create(foldFirst ? (byte)(_first | 0x20) : _first);
+        var last = Vector128.Create(foldLast ? (byte)(_last | 0x20) : _last);
+        var rare = Vector128.Create(foldRare ? (byte)(_rare | 0x20) : _rare);
+        var bit20 = Vector128.Create((byte)0x20);
+        var checkFirst = _filterAt != 0;
+        var checkLast = _filterAt != len - 1;
+        var checkRare = _useRare && _filterAt != _rareAt;
+        var unroll = lastVec - 48;
+        for (; i <= unroll; i += 64)
+        {
+            var hit = -1;
+            for (var block = 0; block < 64; block += 16)
+            {
+                var at = i + block;
+                var mask = DenseMask128(basePtr, at, len, filter, first, last, rare, bit20, foldFilter, foldFirst, foldLast, foldRare, checkFirst, checkLast, checkRare);
+                if (mask == 0)
+                {
+                    continue;
+                }
+
+                hit = ConfirmBits(haystack, at, mask, endsMatched: true);
+                if (hit >= 0)
+                {
+                    return hit;
+                }
+            }
+        }
+
+        for (; i <= lastVec; i += 16)
+        {
+            var mask = DenseMask128(basePtr, i, len, filter, first, last, rare, bit20, foldFilter, foldFirst, foldLast, foldRare, checkFirst, checkLast, checkRare);
+            if (mask == 0)
+            {
+                continue;
+            }
+
+            var found = ConfirmBits(haystack, i, mask, endsMatched: true);
+            if (found >= 0)
+            {
+                return found;
+            }
+        }
+
+        return -1;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static unsafe uint ProbeMask128(byte* at, Vector128<byte> filter, Vector128<byte> bit20, bool fold)
+    {
+        var chunk = Sse2.LoadVector128(at);
+        if (fold)
+        {
+            chunk = Sse2.Or(chunk, bit20);
+        }
+
+        return (uint)Sse2.MoveMask(Sse2.CompareEqual(chunk, filter));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private unsafe uint DenseMask128(
+        byte* basePtr,
+        int at,
+        int len,
+        Vector128<byte> filter,
+        Vector128<byte> first,
+        Vector128<byte> last,
+        Vector128<byte> rare,
+        Vector128<byte> bit20,
+        bool foldFilter,
+        bool foldFirst,
+        bool foldLast,
+        bool foldRare,
+        bool checkFirst,
+        bool checkLast,
+        bool checkRare)
+    {
+        var mask = ProbeMask128(basePtr + at + _filterAt, filter, bit20, foldFilter);
+        if (mask == 0)
+        {
+            return 0;
+        }
+
+        if (checkFirst)
+        {
+            mask &= ProbeMask128(basePtr + at, first, bit20, foldFirst);
+            if (mask == 0)
+            {
+                return 0;
+            }
+        }
+
+        if (checkLast)
+        {
+            mask &= ProbeMask128(basePtr + at + len - 1, last, bit20, foldLast);
+            if (mask == 0)
+            {
+                return 0;
+            }
+        }
+
+        if (checkRare)
+        {
+            mask &= ProbeMask128(basePtr + at + _rareAt, rare, bit20, foldRare);
+        }
+
+        return mask;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private unsafe int ConfirmOneSse2(ReadOnlySpan<byte> haystack, byte* basePtr, int at)
+    {
+        var len = _one!.Length;
+        var head = Sse2.LoadVector128(basePtr + at);
+        var tail = Sse2.LoadVector128(basePtr + at + len - 1);
+        var hm = CompareFold128(head, _first, _firstAlt, _ignoreCase && _firstFold);
+        var tm = CompareFold128(tail, _last, _lastAlt, _ignoreCase && _lastFold);
+        var mask = Sse2.And(hm, tm);
+        if (_useRare)
+        {
+            var mid = Sse2.LoadVector128(basePtr + at + _rareAt);
+            var rm = CompareFold128(mid, _rare, _rareAlt, _ignoreCase && _rareFold);
+            mask = Sse2.And(mask, rm);
+        }
+
+        return ConfirmBits(haystack, at, (uint)Sse2.MoveMask(mask), endsMatched: true);
+    }
+
+    /// <summary>
+    /// ASCII letter fold is one compare: <c>b | 0x20</c> maps both cases of a letter onto one byte,
+    /// and no other byte lands on that value.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<byte> CompareFold128(Vector128<byte> chunk, byte expected, byte alt, bool fold)
+    {
+        if (!fold)
+        {
+            return Sse2.CompareEqual(chunk, Vector128.Create(expected));
+        }
+
+        _ = alt;
+        return Sse2.CompareEqual(Sse2.Or(chunk, Vector128.Create((byte)0x20)), Vector128.Create((byte)(expected | 0x20)));
     }
 
     private unsafe int ScanManySse2(ReadOnlySpan<byte> haystack)
@@ -983,8 +1161,9 @@ internal sealed partial class SimdLiteralScanner
             (byte)'e' or (byte)'t' or (byte)'a' or (byte)'o' or (byte)'i' or (byte)'n' or (byte)'s' or (byte)' ' => 40,
             (byte)'r' or (byte)'h' or (byte)'l' or (byte)'d' or (byte)'c' or (byte)'u' or (byte)'m' => 30,
             (byte)'_' or (byte)'.' or (byte)'/' or (byte)'\\' or (byte)'(' or (byte)')' or (byte)'"' or (byte)'\'' => 24,
+            (byte)'b' or (byte)'f' or (byte)'g' or (byte)'k' or (byte)'p' or (byte)'v' or (byte)'w' or (byte)'y' => 16,
             >= (byte)'0' and <= (byte)'9' => 18,
-            >= (byte)'a' and <= (byte)'z' => 12,
+            (byte)'j' or (byte)'q' or (byte)'x' or (byte)'z' => 3,
             _ => value < 32 ? 1 : 4,
         };
     }

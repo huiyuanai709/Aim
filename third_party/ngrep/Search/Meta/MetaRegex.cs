@@ -30,6 +30,7 @@ internal sealed class MetaRegex
     public static MetaRegex Wrap(ByteProgram program, string pattern, bool ignoreCase)
     {
         ByteProgram? fast = program is LiteralProgram or LiteralAltProgram or ClassRunProgram or SequenceProgram or ClassBoundaryProgram
+            or LiteralGapProgram or ClassSequenceProgram
             ? program
             : null;
         PikeProgram? pike = null;
@@ -57,11 +58,29 @@ internal sealed class MetaRegex
         return new MetaRegex(fast, dfa, pike, literals, ignoreCase, lineWindow);
     }
 
+    /// <summary>
+    /// ASCII literals around a dot keep the same spans in valid UTF-8: a lead or
+    /// continuation byte is never an ASCII literal, and newline is never inside one.
+    /// </summary>
+    public bool Utf8Safe => _fast is LiteralGapProgram;
+
     public bool TryCountLines(ReadOnlySpan<byte> text, bool allowNewline, int limit, out int lines)
     {
         if (_fast is ClassBoundaryProgram boundary)
         {
             lines = boundary.CountLines(text, allowNewline, limit);
+            return true;
+        }
+
+        if (_fast is LiteralGapProgram gap)
+        {
+            lines = gap.CountLines(text, allowNewline, limit);
+            return true;
+        }
+
+        if (_fast is ClassSequenceProgram sequence)
+        {
+            lines = sequence.CountLines(text, allowNewline, limit);
             return true;
         }
 
@@ -74,6 +93,16 @@ internal sealed class MetaRegex
         if (_fast is ClassBoundaryProgram boundary)
         {
             return boundary.TryWriteRaw(text, allowNewline, raw, limit);
+        }
+
+        if (_fast is LiteralGapProgram gap)
+        {
+            return gap.TryWriteRaw(text, allowNewline, raw, limit);
+        }
+
+        if (_fast is ClassSequenceProgram sequence)
+        {
+            return sequence.TryWriteRaw(text, allowNewline, raw, limit);
         }
 
         return false;

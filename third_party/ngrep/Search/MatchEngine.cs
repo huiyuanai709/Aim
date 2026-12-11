@@ -352,7 +352,8 @@ internal sealed class MatchPlan
         }
 
         bytes = bytes[TextFiles.Utf8BomLength(bytes)..];
-        if (!Ascii.IsValid(bytes))
+        var ascii = Ascii.IsValid(bytes);
+        if (!ascii && (plan.Word || plan.Metas.Length != 1 || !plan.Metas[0].Utf8Safe || !System.Text.Unicode.Utf8.IsValid(bytes)))
         {
             return false;
         }
@@ -443,7 +444,7 @@ internal sealed class MatchPlan
         }
 
         var before = matches.Count;
-        if (!EmitByteHits(bytes, relativePath, hits, matches, plan.MaxCount, raw, plan.NeedLineText, knownAscii: true))
+        if (!EmitByteHits(bytes, relativePath, hits, matches, plan.MaxCount, raw, plan.NeedLineText, knownAscii: ascii))
         {
             matches.RemoveRange(before, matches.Count - before);
             return false;
