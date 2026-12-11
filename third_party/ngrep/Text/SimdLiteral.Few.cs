@@ -454,16 +454,38 @@ internal sealed partial class SimdLiteralScanner
             {
                 var a2 = Vector128.Create(n0[2]);
                 var b2 = Vector128.Create(n1[2]);
+                var pair = limit - width;
+                for (; i <= pair; i += width * 2)
+                {
+                    var firstBits = TwoPrefixMask(basePtr + i, a0, a1, a2, b0, b1, b2);
+                    var secondBits = TwoPrefixMask(basePtr + i + width, a0, a1, a2, b0, b1, b2);
+                    if ((firstBits | secondBits) == 0)
+                    {
+                        continue;
+                    }
+
+                    if (firstBits != 0)
+                    {
+                        var found = ConfirmBits(haystack, i, firstBits, endsMatched: false);
+                        if (found >= 0)
+                        {
+                            return found;
+                        }
+                    }
+
+                    if (secondBits != 0)
+                    {
+                        var found = ConfirmBits(haystack, i + width, secondBits, endsMatched: false);
+                        if (found >= 0)
+                        {
+                            return found;
+                        }
+                    }
+                }
+
                 for (; i <= limit; i += width)
                 {
-                    var c0 = Sse2.LoadVector128(basePtr + i);
-                    var c1 = Sse2.LoadVector128(basePtr + i + 1);
-                    var c2 = Sse2.LoadVector128(basePtr + i + 2);
-                    var m0 = Sse2.And(Sse2.CompareEqual(c0, a0), Sse2.CompareEqual(c1, a1));
-                    m0 = Sse2.And(m0, Sse2.CompareEqual(c2, a2));
-                    var m1 = Sse2.And(Sse2.CompareEqual(c0, b0), Sse2.CompareEqual(c1, b1));
-                    m1 = Sse2.And(m1, Sse2.CompareEqual(c2, b2));
-                    var bits = (uint)Sse2.MoveMask(Sse2.Or(m0, m1));
+                    var bits = TwoPrefixMask(basePtr + i, a0, a1, a2, b0, b1, b2);
                     if (bits == 0)
                     {
                         continue;
@@ -759,48 +781,72 @@ internal sealed partial class SimdLiteralScanner
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Vector512<byte> Eq512(Vector512<byte> chunk, Vector512<byte> expected, Vector512<byte> alt, bool fold)
     {
-        var mask = Avx512BW.CompareEqual(chunk, expected);
         if (!fold)
         {
-            return mask;
+            return Avx512BW.CompareEqual(chunk, expected);
         }
 
-        return Avx512F.Or(mask, Avx512BW.CompareEqual(chunk, alt));
+        // One compare: b | 0x20 collapses both cases of an ASCII letter, and nothing else.
+        _ = alt;
+        var bit = Vector512.Create((byte)0x20);
+        return Avx512BW.CompareEqual(Avx512F.Or(chunk, bit), Avx512F.Or(expected, bit));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Vector256<byte> Eq256(Vector256<byte> chunk, Vector256<byte> expected, Vector256<byte> alt, bool fold)
     {
-        var mask = Avx2.CompareEqual(chunk, expected);
         if (!fold)
         {
-            return mask;
+            return Avx2.CompareEqual(chunk, expected);
         }
 
-        return Avx2.Or(mask, Avx2.CompareEqual(chunk, alt));
+        _ = alt;
+        var bit = Vector256.Create((byte)0x20);
+        return Avx2.CompareEqual(Avx2.Or(chunk, bit), Avx2.Or(expected, bit));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static unsafe uint TwoPrefixMask(
+        byte* at,
+        Vector128<byte> a0,
+        Vector128<byte> a1,
+        Vector128<byte> a2,
+        Vector128<byte> b0,
+        Vector128<byte> b1,
+        Vector128<byte> b2)
+    {
+        var c0 = Sse2.LoadVector128(at);
+        var c1 = Sse2.LoadVector128(at + 1);
+        var c2 = Sse2.LoadVector128(at + 2);
+        var m0 = Sse2.And(Sse2.CompareEqual(c0, a0), Sse2.CompareEqual(c1, a1));
+        m0 = Sse2.And(m0, Sse2.CompareEqual(c2, a2));
+        var m1 = Sse2.And(Sse2.CompareEqual(c0, b0), Sse2.CompareEqual(c1, b1));
+        m1 = Sse2.And(m1, Sse2.CompareEqual(c2, b2));
+        return (uint)Sse2.MoveMask(Sse2.Or(m0, m1));
+    }
+
     private static Vector128<byte> Eq128(Vector128<byte> chunk, Vector128<byte> expected, Vector128<byte> alt, bool fold)
     {
-        var mask = Sse2.CompareEqual(chunk, expected);
         if (!fold)
         {
-            return mask;
+            return Sse2.CompareEqual(chunk, expected);
         }
 
-        return Sse2.Or(mask, Sse2.CompareEqual(chunk, alt));
+        _ = alt;
+        var bit = Vector128.Create((byte)0x20);
+        return Sse2.CompareEqual(Sse2.Or(chunk, bit), Sse2.Or(expected, bit));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Vector128<byte> EqVec(Vector128<byte> chunk, Vector128<byte> expected, Vector128<byte> alt, bool fold)
     {
-        var mask = Vector128.Equals(chunk, expected);
         if (!fold)
         {
-            return mask;
+            return Vector128.Equals(chunk, expected);
         }
 
-        return Vector128.BitwiseOr(mask, Vector128.Equals(chunk, alt));
+        _ = alt;
+        var bit = Vector128.Create((byte)0x20);
+        return Vector128.Equals(Vector128.BitwiseOr(chunk, bit), Vector128.BitwiseOr(expected, bit));
     }
 }

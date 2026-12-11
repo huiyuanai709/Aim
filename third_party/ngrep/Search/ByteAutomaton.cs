@@ -70,6 +70,16 @@ internal static class ByteAutomaton
             return true;
         }
 
+        if (TryLiteralGap(ast, options.IgnoreCase, out program))
+        {
+            return true;
+        }
+
+        if (TryClassSequence(ast, out program))
+        {
+            return true;
+        }
+
         if (!TryPike(ast, options.IgnoreCase, out program))
         {
             return false;
@@ -270,6 +280,149 @@ internal static class ByteAutomaton
 
         program = new ClassBoundaryProgram(a0, a1, a2, a3, nl1, min1, max1, b0, b1, b2, b3, nl2, min2, max2);
         return true;
+    }
+
+    /// <summary>
+    /// <c>prefix .* suffix</c> and <c>prefix .+ suffix</c>, greedy or lazy. The dot may
+    /// include the suffix's first byte, which is why <see cref="TrySequence"/> rejects it.
+    /// </summary>
+    private static bool TryLiteralGap(Re ast, bool ignoreCase, out ByteProgram program)
+    {
+        program = null!;
+        var parts = new List<Re>(4);
+        Flatten(ast, parts);
+        if (parts.Count != 3 || parts[0] is not ReLit prefix || prefix.Bytes.Length == 0 || parts[2] is not ReLit suffix || suffix.Bytes.Length == 0)
+        {
+            return false;
+        }
+
+        if (parts[1] is not ReRep rep || rep.Max >= 0 || rep.Min > 64 || rep.Inner is not ReClass dot || !IsDot(dot, out var dotAll))
+        {
+            return false;
+        }
+
+        program = new LiteralGapProgram(prefix.Bytes, suffix.Bytes, rep.Min, rep.Lazy, dotAll, ignoreCase);
+        return true;
+    }
+
+    /// <summary>
+    /// Disjoint class runs, at least three of them, or fewer when a <c>\b</c> anchors an end.
+    /// Two bare runs are <see cref="TryClassBoundary"/>. Overlapping runs, lazy quantifiers,
+    /// and anchors other than <c>\b</c> stay on the Pike VM.
+    /// </summary>
+    private static bool TryClassSequence(Re ast, out ByteProgram program)
+    {
+        program = null!;
+        var parts = new List<Re>(6);
+        Flatten(ast, parts);
+        if (parts.Count < 2)
+        {
+            return false;
+        }
+
+        var index = 0;
+        var lead = false;
+        if (parts[0] is ReAnchor leadAnchor)
+        {
+            if (leadAnchor.Kind != AnchorKind.Word)
+            {
+                return false;
+            }
+
+            lead = true;
+            index++;
+        }
+
+        var masks = new List<ulong>(16);
+        var mins = new List<int>(4);
+        var maxes = new List<int>(4);
+        while (index < parts.Count && parts[index] is not ReAnchor)
+        {
+            if (!TryClassQuant(parts[index], out var m0, out var m1, out var m2, out var m3, out var newline, out var min, out var max, out var lazy))
+            {
+                return false;
+            }
+
+            if (newline || min < 1 || (lazy && max != min))
+            {
+                return false;
+            }
+
+            masks.Add(m0);
+            masks.Add(m1);
+            masks.Add(m2);
+            masks.Add(m3);
+            mins.Add(min);
+            maxes.Add(max);
+            index++;
+        }
+
+        var trail = false;
+        if (index < parts.Count)
+        {
+            if (parts[index] is not ReAnchor trailAnchor || trailAnchor.Kind != AnchorKind.Word || index != parts.Count - 1)
+            {
+                return false;
+            }
+
+            trail = true;
+        }
+
+        if (mins.Count < 2 || (mins.Count == 2 && !lead && !trail))
+        {
+            return false;
+        }
+
+        for (var i = 0; i < mins.Count; i++)
+        {
+            for (var j = i + 1; j < mins.Count; j++)
+            {
+                var a = i * 4;
+                var b = j * 4;
+                if (((masks[a] & masks[b]) | (masks[a + 1] & masks[b + 1]) | (masks[a + 2] & masks[b + 2]) | (masks[a + 3] & masks[b + 3])) != 0)
+                {
+                    return false;
+                }
+            }
+        }
+
+        program = new ClassSequenceProgram(masks.ToArray(), mins.ToArray(), maxes.ToArray(), lead, trail);
+        return true;
+    }
+
+    private static void Flatten(Re node, List<Re> into)
+    {
+        if (node is ReCat cat)
+        {
+            foreach (var part in cat.Parts)
+            {
+                Flatten(part, into);
+            }
+
+            return;
+        }
+
+        into.Add(node);
+    }
+
+    private static bool IsDot(ReClass cls, out bool dotAll)
+    {
+        var line = DotMask(false);
+        if (cls.M0 == line.M0 && cls.M1 == line.M1 && cls.M2 == line.M2 && cls.M3 == line.M3)
+        {
+            dotAll = false;
+            return true;
+        }
+
+        var all = DotMask(true);
+        if (cls.M0 == all.M0 && cls.M1 == all.M1 && cls.M2 == all.M2 && cls.M3 == all.M3)
+        {
+            dotAll = true;
+            return true;
+        }
+
+        dotAll = false;
+        return false;
     }
 
     private static bool TryClassQuant(Re ast, out ulong m0, out ulong m1, out ulong m2, out ulong m3, out bool newline, out int min, out int max, out bool lazy)

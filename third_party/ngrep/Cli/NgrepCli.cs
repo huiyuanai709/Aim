@@ -732,6 +732,9 @@ internal static class NgrepCli
                     NeedMatchText = needMatchText,
                     OneRowPerLine = oneRowPerLine,
                     RawTextLines = rawTextLines,
+                    // A miss has nothing to print except when auto-heading counts examined
+                    // files, or the report is the list of files that did not match.
+                    EmitEmptyFiles = autoHeading || report == ReportMode.FilesWithoutMatch,
                     CancellationToken = cancellationToken,
                     Events = events,
                 });
