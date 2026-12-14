@@ -544,7 +544,7 @@ internal static class NgrepCli
 
         if (result.GetValue(listFiles))
         {
-            return ListFiles(result, glob, iglob, ignoreFile, type, typeNot, adds, noIgnore, noIgnoreVcs, hidden, quiet, noMessages, filesWith, filesWithout, count, nullPaths, cancellationToken);
+            return ListFiles(result, glob, iglob, ignoreFile, type, typeNot, adds, noIgnore, noIgnoreVcs, hidden, quiet, noMessages, filesWith, filesWithout, count, nullPaths, threads, cancellationToken);
         }
 
         var bound = SearchSyntax.Bind(result, typeList: false);
@@ -670,6 +670,19 @@ internal static class NgrepCli
             events = new SearchEvents
             {
                 Batch = stream.File,
+                SerializeBatch = false,
+                BeginConcurrent = stream.EnableConcurrentEmit,
+            };
+        }
+        else
+        {
+            // Quiet prints nothing, but it still has to use the work queue. The batch
+            // only exists so the search can count a hit for the exit code. Counters are
+            // atomic, so a parallel quiet scan does not take the emit lock.
+            events = new SearchEvents
+            {
+                Batch = static _ => { },
+                SerializeBatch = false,
             };
         }
 
@@ -732,6 +745,9 @@ internal static class NgrepCli
                     NeedMatchText = needMatchText,
                     OneRowPerLine = oneRowPerLine,
                     RawTextLines = rawTextLines,
+                    // A miss has nothing to print except when auto-heading counts examined
+                    // files, or the report is the list of files that did not match.
+                    EmitEmptyFiles = autoHeading || report == ReportMode.FilesWithoutMatch,
                     CancellationToken = cancellationToken,
                     Events = events,
                 });
@@ -848,6 +864,7 @@ internal static class NgrepCli
         Option<bool> filesWithout,
         Option<bool> count,
         Option<bool> nullPaths,
+        Option<int> threads,
         CancellationToken cancellationToken)
     {
         if (result.GetValue(filesWith) || result.GetValue(filesWithout) || result.GetValue(count))
@@ -870,7 +887,8 @@ internal static class NgrepCli
                 includeHidden: result.GetValue(hidden),
                 filter,
                 result.GetValue(noMessages),
-                cancellationToken);
+                cancellationToken,
+                ThreadCount(result, threads));
         }
         catch (SearchPathException ex)
         {

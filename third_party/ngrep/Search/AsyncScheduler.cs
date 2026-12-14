@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Threading.Channels;
 using Ngrep.Ignore;
 
@@ -108,7 +109,10 @@ internal static class AsyncScheduler
         int workers,
         CancellationToken cancellation,
         Func<ConfirmFile, List<SearchMatch>, CancellationToken, ValueTask<ConfirmResult>> collect,
-        Action<ConfirmFile, List<SearchMatch>, ConfirmResult> onFile)
+        Action<ConfirmFile, List<SearchMatch>, ConfirmResult> onFile,
+        bool emitEmpty = true,
+        bool stopOnMatch = false,
+        bool serializeEmit = true)
     {
         cancellation.ThrowIfCancellationRequested();
         var root = TreeWalker.CreateRoot(walkRoot, policy);
@@ -116,11 +120,11 @@ internal static class AsyncScheduler
         root = TreeWalker.Start(root, options);
         if (workers <= 1)
         {
-            await EmitSequential(root, options, stats, filter, cancellation, collect, onFile);
+            await EmitSequential(root, options, stats, filter, cancellation, collect, onFile, emitEmpty, stopOnMatch);
             return;
         }
 
-        await EmitParallel(root, options, stats, filter, workers, cancellation, collect, onFile);
+        await EmitParallel(root, options, stats, filter, workers, cancellation, collect, onFile, emitEmpty, stopOnMatch, serializeEmit);
     }
 
     private static async Task EmitSequential(
@@ -130,7 +134,9 @@ internal static class AsyncScheduler
         PathFilter filter,
         CancellationToken cancellation,
         Func<ConfirmFile, List<SearchMatch>, CancellationToken, ValueTask<ConfirmResult>> collect,
-        Action<ConfirmFile, List<SearchMatch>, ConfirmResult> onFile)
+        Action<ConfirmFile, List<SearchMatch>, ConfirmResult> onFile,
+        bool emitEmpty,
+        bool stopOnMatch)
     {
         var stack = new Stack<WalkDir>();
         stack.Push(root);
@@ -152,7 +158,16 @@ internal static class AsyncScheduler
                 var local = new List<SearchMatch>();
                 var confirm = new ConfirmFile(file.FullPath, file.RelativePath);
                 var result = await collect(confirm, local, cancellation);
-                onFile(confirm, local, result);
+                var printable = result.Matched || result.Lines > 0 || result.RawBody != null || local.Count > 0;
+                if (emitEmpty || printable)
+                {
+                    onFile(confirm, local, result);
+                }
+
+                if (stopOnMatch && printable)
+                {
+                    return;
+                }
             }
 
             for (var i = children.Count - 1; i >= 0; i--)
@@ -170,205 +185,256 @@ internal static class AsyncScheduler
         int workers,
         CancellationToken cancellation,
         Func<ConfirmFile, List<SearchMatch>, CancellationToken, ValueTask<ConfirmResult>> collect,
-        Action<ConfirmFile, List<SearchMatch>, ConfirmResult> onFile)
+        Action<ConfirmFile, List<SearchMatch>, ConfirmResult> onFile,
+        bool emitEmpty,
+        bool stopOnMatch,
+        bool serializeEmit)
     {
-        var pump = new ScanPump();
-        using var registration = cancellation.UnsafeRegister(static state => ((ScanPump)state!).Stop(), pump);
-        pump.Schedule(root);
-
-        // Several listers so a large sibling (AppData, node_modules) does not
-        // stand in front of every other top-level directory. Searchers are the
-        // same pool width the user asked for with -j.
-        var walkerCount = Math.Min(workers, Math.Clamp(Math.Max(workers / 2, 2), 2, 8));
-        var walkers = new Task[walkerCount];
-        for (var i = 0; i < walkers.Length; i++)
+        using var queue = new WorkQueue();
+        using var registration = cancellation.UnsafeRegister(static state => ((WorkQueue)state!).Stop(), queue);
+        if (!queue.PushDir(root))
         {
-            walkers[i] = Task.Run(() => pump.Walk(options, stats, filter, cancellation), CancellationToken.None);
+            cancellation.ThrowIfCancellationRequested();
+            return;
         }
 
-        var emitGate = new object();
-        var searchers = new Task[workers];
-        for (var i = 0; i < searchers.Length; i++)
+        // Match output formats on the worker and locks only while writing that file.
+        // Quiet counts with atomics and does not take a lock. Other callbacks still
+        // share one lock across the whole callback, which is what keeps a hand-written
+        // batch delegate single-threaded.
+        var emitGate = serializeEmit ? new object() : null;
+        // A quiet hit is a short search. One worker runs on this thread so the first
+        // directory is listed without waiting for the pool. The others still run, so a
+        // full-tree miss keeps the parallel walk.
+        void Worker()
         {
-            searchers[i] = Task.Run(async () =>
-            {
-                try
-                {
-                    await foreach (var file in pump.Files.Reader.ReadAllAsync(CancellationToken.None))
-                    {
-                        if (Volatile.Read(ref pump.Halt) != 0 || cancellation.IsCancellationRequested)
-                        {
-                            pump.Stop();
-                            break;
-                        }
+                var files = new List<WalkedFile>(32);
+                var children = new List<WalkDir>(8);
+                var local = new List<SearchMatch>(4);
 
-                        var local = new List<SearchMatch>();
-                        var result = await collect(file, local, cancellation);
-                        lock (emitGate)
+                bool Scan(ConfirmFile file)
+                {
+                    local.Clear();
+                    var pending = collect(file, local, cancellation);
+                    var result = pending.IsCompletedSuccessfully
+                        ? pending.Result
+                        : pending.AsTask().GetAwaiter().GetResult();
+                    var printable = result.Matched || result.Lines > 0 || result.RawBody != null || local.Count > 0;
+                    if (emitEmpty || printable)
+                    {
+                        if (emitGate != null)
+                        {
+                            lock (emitGate)
+                            {
+                                onFile(file, local, result);
+                            }
+                        }
+                        else
                         {
                             onFile(file, local, result);
                         }
                     }
+
+                    if (stopOnMatch && printable)
+                    {
+                        queue.Stop();
+                        return false;
+                    }
+
+                    return true;
                 }
-                catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+
+                try
                 {
-                    pump.Stop();
+                    while (queue.Take(out var work))
+                    {
+                        try
+                        {
+                            if (queue.Halted || cancellation.IsCancellationRequested)
+                            {
+                                queue.Stop();
+                                continue;
+                            }
+
+                            if (work.IsFile)
+                            {
+                                Scan(work.File);
+                            }
+                            else
+                            {
+                                TreeWalker.Collect(work.Dir, options, stats, files, children, cancellation);
+                                foreach (var child in children)
+                                {
+                                    if (!queue.PushDir(child))
+                                    {
+                                        queue.Stop();
+                                        break;
+                                    }
+                                }
+
+                                if (queue.Halted)
+                                {
+                                    continue;
+                                }
+
+                                foreach (var file in files)
+                                {
+                                    if (!filter.Accepts(file.RelativePath))
+                                    {
+                                        continue;
+                                    }
+
+                                    if (!queue.PushFile(new ConfirmFile(file.FullPath, file.RelativePath)))
+                                    {
+                                        queue.Stop();
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+                        {
+                            queue.Stop();
+                        }
+                        catch (Exception ex)
+                        {
+                            queue.Fail(ex);
+                        }
+                        finally
+                        {
+                            queue.FinishedOne();
+                        }
+                    }
                 }
-                catch (ChannelClosedException)
+                catch (Exception ex) when (ex is not OperationCanceledException)
                 {
+                    queue.Fail(ex);
                 }
-                catch (Exception ex)
-                {
-                    pump.Fail(ex);
-                }
-            }, CancellationToken.None);
+        }
+
+        var inline = stopOnMatch && workers > 1;
+        var tasks = new Task[inline ? workers - 1 : workers];
+        for (var i = 0; i < tasks.Length; i++)
+        {
+            tasks[i] = Task.Run(Worker);
+        }
+
+        if (inline)
+        {
+            Worker();
         }
 
         try
         {
-            await Task.WhenAll(walkers.Concat(searchers));
+            if (tasks.Length > 0)
+            {
+                await Task.WhenAll(tasks);
+            }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            pump.Fail(ex);
+            queue.Fail(ex);
         }
 
-        if (pump.Failure != null)
+        if (queue.Failure != null)
         {
-            throw pump.Failure;
+            throw queue.Failure;
         }
 
         cancellation.ThrowIfCancellationRequested();
     }
 
     /// <summary>
-    /// Pending-directory count plus the two channels. <see cref="Inflight"/> counts
-    /// directories that have been queued and not yet finished. The last one completes
-    /// both channels so searchers drain and exit.
+    /// Directories and files share one stack. The worker that lists a directory pushes
+    /// its files and subdirectories, and every worker both lists and searches, so a
+    /// flat directory is not stuck behind a single lister and a channel hop.
     /// </summary>
-    private sealed class ScanPump
+    private sealed class WorkQueue : IDisposable
     {
-        public int Halt;
-        public int Inflight;
-        public Exception? Failure;
-        public readonly Channel<WalkDir> Dirs = Channel.CreateUnbounded<WalkDir>(new UnboundedChannelOptions
-        {
-            SingleReader = false,
-            SingleWriter = false,
-        });
-        public readonly Channel<ConfirmFile> Files = Channel.CreateBounded<ConfirmFile>(new BoundedChannelOptions(64)
-        {
-            SingleReader = false,
-            SingleWriter = false,
-            FullMode = BoundedChannelFullMode.Wait,
-        });
+        private readonly BlockingCollection<Work> _items = new(new ConcurrentStack<Work>());
+        private int _pending;
+        private int _halt;
+        private int _completed;
+        private Exception? _failure;
 
-        public void Schedule(WalkDir dir)
+        public bool Halted => Volatile.Read(ref _halt) != 0;
+
+        public Exception? Failure => Volatile.Read(ref _failure);
+
+        public bool PushDir(WalkDir dir) => Push(new Work(false, dir, default));
+
+        public bool PushFile(ConfirmFile file) => Push(new Work(true, default, file));
+
+        public bool Take(out Work work)
         {
-            Interlocked.Increment(ref Inflight);
-            if (!Dirs.Writer.TryWrite(dir))
+            try
             {
-                FinishOne();
+                work = _items.Take();
+                return true;
+            }
+            catch (InvalidOperationException)
+            {
+                work = default;
+                return false;
             }
         }
 
-        public void FinishOne()
+        public void FinishedOne()
         {
-            if (Interlocked.Decrement(ref Inflight) == 0)
+            if (Interlocked.Decrement(ref _pending) == 0)
             {
                 Complete();
             }
         }
 
-        public void Complete()
-        {
-            Dirs.Writer.TryComplete();
-            Files.Writer.TryComplete();
-        }
-
         public void Stop()
         {
-            Volatile.Write(ref Halt, 1);
+            Volatile.Write(ref _halt, 1);
             Complete();
         }
 
         public void Fail(Exception ex)
         {
-            Interlocked.CompareExchange(ref Failure, ex, null);
+            Interlocked.CompareExchange(ref _failure, ex, null);
             Stop();
         }
 
-        public async Task Walk(WalkOptions options, WalkStats stats, PathFilter filter, CancellationToken cancellation)
+        public void Dispose() => _items.Dispose();
+
+        private bool Push(Work work)
         {
-            var listed = new List<WalkedFile>(32);
-            var children = new List<WalkDir>(8);
+            if (Volatile.Read(ref _halt) != 0 || Volatile.Read(ref _completed) != 0)
+            {
+                return false;
+            }
+
+            Interlocked.Increment(ref _pending);
             try
             {
-                await foreach (var dir in Dirs.Reader.ReadAllAsync(CancellationToken.None))
-                {
-                    try
-                    {
-                        if (Volatile.Read(ref Halt) != 0 || cancellation.IsCancellationRequested)
-                        {
-                            Stop();
-                            break;
-                        }
-
-                        TreeWalker.Collect(dir, options, stats, listed, children, cancellation);
-                        foreach (var file in listed)
-                        {
-                            if (!filter.Accepts(file.RelativePath))
-                            {
-                                continue;
-                            }
-
-                            if (Volatile.Read(ref Halt) != 0 || cancellation.IsCancellationRequested)
-                            {
-                                Stop();
-                                break;
-                            }
-
-                            await Files.Writer.WriteAsync(new ConfirmFile(file.FullPath, file.RelativePath), cancellation);
-                        }
-
-                        if (Volatile.Read(ref Halt) != 0 || cancellation.IsCancellationRequested)
-                        {
-                            Stop();
-                            break;
-                        }
-
-                        foreach (var child in children)
-                        {
-                            Schedule(child);
-                        }
-                    }
-                    catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
-                    {
-                        Stop();
-                        break;
-                    }
-                    catch (ChannelClosedException)
-                    {
-                        Stop();
-                        break;
-                    }
-                    catch (Exception ex)
-                    {
-                        Fail(ex);
-                        break;
-                    }
-                    finally
-                    {
-                        FinishOne();
-                    }
-                }
+                _items.Add(work);
+                return true;
             }
-            catch (ChannelClosedException)
+            catch (InvalidOperationException)
             {
-                Stop();
+                if (Interlocked.Decrement(ref _pending) == 0)
+                {
+                    Complete();
+                }
+
+                return false;
+            }
+        }
+
+        private void Complete()
+        {
+            if (Interlocked.Exchange(ref _completed, 1) == 0)
+            {
+                _items.CompleteAdding();
             }
         }
     }
+
+    private readonly record struct Work(bool IsFile, WalkDir Dir, ConfirmFile File);
 
     private static async Task<List<SearchMatch>> ScanSequential(
         WalkDir root,

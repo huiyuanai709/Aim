@@ -10,15 +10,17 @@
     <TargetFramework>net11.0</TargetFramework>
     <AssemblyName>Ngrep</AssemblyName>
     <RootNamespace>Ngrep</RootNamespace>
-    <Version>0.22.0</Version>
+    <Version>0.24.0</Version>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <LangVersion>latest</LangVersion>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- Roslyn feature runtime-async=on, same switch as this upstream commit. SDK 11.0.100 passes $(Features) as -features:. -->
+    <Features>runtime-async=on</Features>
     <IsPackable>false</IsPackable>
     <IsAotCompatible>true</IsAotCompatible>
     <JsonSerializerIsReflectionEnabledByDefault>false</JsonSerializerIsReflectionEnabledByDefault>
-    <Description>Vendored ngrep search library (huiyuanai709/ngrep v0.22.0). SIMD scanners included.</Description>
+    <Description>Vendored ngrep search library (huiyuanai709/ngrep v0.24.0). SIMD scanners included.</Description>
   </PropertyGroup>
 
   <ItemGroup>

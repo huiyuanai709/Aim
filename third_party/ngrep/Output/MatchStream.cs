@@ -6,12 +6,14 @@ namespace Ngrep.Output;
 
 internal static partial class MachineOutput
 {
-    /// <summary>
-    /// Writes search hits as files finish, in the order batches arrive.
-    /// Call <see cref="Complete"/> after the search so JSON arrays and the rgjson summary close.
-    /// </summary>
-    internal sealed class MatchStream
-    {
+        /// <summary>
+        /// Writes search hits as files finish, in the order batches arrive.
+        /// Parallel search formats each file on the worker that confirmed it and locks
+        /// only while that file's buffer is written, so lines from one file stay together.
+        /// Call <see cref="Complete"/> after the search so JSON arrays and the rgjson summary close.
+        /// </summary>
+        internal sealed class MatchStream
+        {
         private readonly OutputFormat _format;
         private readonly SearchPresentation _presentation;
         private readonly bool _holdAutoHeading;
@@ -33,6 +35,14 @@ internal static partial class MachineOutput
         private int _rgFiles;
         private int _rgMatches;
         private int _rgLines;
+        private readonly object _write = new();
+        private int _concurrent;
+
+        [ThreadStatic]
+        private static StringBuilder? _localSink;
+
+        [ThreadStatic]
+        private static System.Buffers.ArrayBufferWriter<byte>? _localRaw;
 
         public MatchStream(OutputFormat format, SearchPresentation presentation, bool holdAutoHeading)
         {
@@ -44,6 +54,24 @@ internal static partial class MachineOutput
         }
 
         public void File(SearchBatch batch)
+        {
+            if (Volatile.Read(ref _concurrent) == 0)
+            {
+                FileSingle(batch);
+                return;
+            }
+
+            FileConcurrent(batch);
+        }
+
+        /// <summary>
+        /// Switches this writer so <see cref="File"/> may run on several workers.
+        /// Each worker formats into a thread-local buffer. The stdout lock is taken
+        /// only when that buffer is non-empty.
+        /// </summary>
+        internal void EnableConcurrentEmit() => Volatile.Write(ref _concurrent, 1);
+
+        private void FileSingle(SearchBatch batch)
         {
             if (!batch.Examined)
             {
@@ -197,6 +225,14 @@ internal static partial class MachineOutput
             switch (_format)
             {
                 case OutputFormat.Text:
+                    if (!_presentation.Color)
+                    {
+                        // A path per file, flushed once per file, was most of -l after the
+                        // scan had already stopped. The block buffer flushes itself.
+                        AppendPath(path);
+                        return;
+                    }
+
                     TextLayout.WriteFilePath(path, _presentation);
                     break;
                 case OutputFormat.Ndjson:
@@ -211,6 +247,24 @@ internal static partial class MachineOutput
             }
 
             Console.Out.Flush();
+        }
+
+        private void AppendPath(string path)
+        {
+            _sink.Append(path);
+            if (_presentation.NullPaths)
+            {
+                _sink.Append('\0');
+            }
+            else
+            {
+                _sink.Append('\n');
+            }
+
+            if (_flushEachLine || _sink.Length >= SinkFlush)
+            {
+                FlushSink();
+            }
         }
 
         private void CountOnly(string path, int count)
@@ -299,8 +353,24 @@ internal static partial class MachineOutput
             Console.Out.Flush();
         }
 
-        private void WriteTextFile(IReadOnlyList<SearchMatch> matches)
+        private void WriteTextFile(IReadOnlyList<SearchMatch> matches) =>
+            WriteTextInto(matches, _sink, flush: true);
+
+        /// <summary>
+        /// Formats one file into <paramref name="target"/>. The single-threaded writer
+        /// passes the shared sink and flushes as it goes. Parallel emit passes a
+        /// per-worker builder and publishes that builder under the stdout lock.
+        /// </summary>
+        private void WriteTextInto(IReadOnlyList<SearchMatch> matches, StringBuilder target, bool flush)
         {
+            void After()
+            {
+                if (flush)
+                {
+                    AfterLine();
+                }
+            }
+
             var lines = LineIndex(matches, _presentation, _presentation.OnlyMatching);
             if (_presentation.OnlyMatching || matches.All(static match => match.Before == null && match.After == null))
             {
@@ -318,11 +388,15 @@ internal static partial class MachineOutput
                     lastPath = match.Path;
                     lastWrittenLine = match.Line;
                     EnsureHeading(match.Path);
-                    WriteMatchLine(match, MatchBody(match, lines, _presentation, _presentation.OnlyMatching), _presentation, includePath: _presentation.WithFilename && !_useHeading, colorizeBody: _presentation.Replacer == null, _sink);
-                    AfterLine();
+                    WriteMatchLine(match, MatchBody(match, lines, _presentation, _presentation.OnlyMatching), _presentation, includePath: _presentation.WithFilename && !_useHeading, colorizeBody: _presentation.Replacer == null, target);
+                    After();
                 }
 
-                FlushSink();
+                if (flush)
+                {
+                    FlushSink();
+                }
+
                 return;
             }
 
@@ -351,8 +425,8 @@ internal static partial class MachineOutput
                 lastMatchLine = match.Line;
                 if (match.Before == null && match.After == null)
                 {
-                    WriteMatchLine(match, MatchBody(match, lines, _presentation, onlyMatching: false), _presentation, includePath: _presentation.WithFilename && !_useHeading, colorizeBody: _presentation.Replacer == null, _sink);
-                    AfterLine();
+                    WriteMatchLine(match, MatchBody(match, lines, _presentation, onlyMatching: false), _presentation, includePath: _presentation.WithFilename && !_useHeading, colorizeBody: _presentation.Replacer == null, target);
+                    After();
                     continue;
                 }
 
@@ -360,8 +434,8 @@ internal static partial class MachineOutput
                 var upcoming = NextVisible(before, fileMatches, match.Line);
                 if (printed && upcoming > lastLine + 1)
                 {
-                    _sink.Append("--").Append(Console.Out.NewLine);
-                    AfterLine();
+                    target.Append("--").Append(Console.Out.NewLine);
+                    After();
                 }
 
                 foreach (var line in before)
@@ -371,20 +445,20 @@ internal static partial class MachineOutput
                         continue;
                     }
 
-                    WriteContextLine(match.Path, line.Line, line.Text, _presentation, includePath: _presentation.WithFilename && !_useHeading, _sink);
+                    WriteContextLine(match.Path, line.Line, line.Text, _presentation, includePath: _presentation.WithFilename && !_useHeading, target);
                     lastLine = line.Line;
                     printed = true;
-                    AfterLine();
+                    After();
                 }
 
-                WriteMatchLine(match, MatchBody(match, lines, _presentation, onlyMatching: false), _presentation, includePath: _presentation.WithFilename && !_useHeading, colorizeBody: _presentation.Replacer == null, _sink);
+                WriteMatchLine(match, MatchBody(match, lines, _presentation, onlyMatching: false), _presentation, includePath: _presentation.WithFilename && !_useHeading, colorizeBody: _presentation.Replacer == null, target);
                 if (match.Line > lastLine)
                 {
                     lastLine = match.Line;
                 }
 
                 printed = true;
-                AfterLine();
+                After();
                 foreach (var line in match.After ?? [])
                 {
                     if (line.Line <= lastLine || fileMatches.Contains(line.Line))
@@ -392,13 +466,16 @@ internal static partial class MachineOutput
                         continue;
                     }
 
-                    WriteContextLine(match.Path, line.Line, line.Text, _presentation, includePath: _presentation.WithFilename && !_useHeading, _sink);
+                    WriteContextLine(match.Path, line.Line, line.Text, _presentation, includePath: _presentation.WithFilename && !_useHeading, target);
                     lastLine = line.Line;
-                    AfterLine();
+                    After();
                 }
             }
 
-            FlushSink();
+            if (flush)
+            {
+                FlushSink();
+            }
         }
 
         /// <summary>
@@ -638,5 +715,149 @@ internal static partial class MachineOutput
             Console.WriteLine();
             Console.Out.Flush();
         }
+
+        private void FileConcurrent(SearchBatch batch)
+        {
+            if (!batch.Examined)
+            {
+                return;
+            }
+
+            // Headings, JSON, and the path/count reports share writer state across files.
+            // A terminal also flushes each line. Those stay entirely under the write lock.
+            // A piped text dump formats into a per-worker buffer first.
+            if (!CanFormatApart(batch))
+            {
+                lock (_write)
+                {
+                    FileSingle(batch);
+                }
+
+                return;
+            }
+
+            if (batch.RawBody != null)
+            {
+                var raw = RentRaw();
+                raw.Clear();
+                BufferRawRows(batch.Path, batch.RawBody, batch.RawRows ?? [], raw);
+                PublishRaw(raw);
+                return;
+            }
+
+            var sink = RentSink();
+            sink.Clear();
+            WriteTextInto(batch.Matches, sink, flush: false);
+            PublishText(sink);
+        }
+
+        /// <summary>
+        /// True when this file's bytes do not depend on another file's heading, JSON
+        /// comma, or per-line terminal flush. The worker can format before it waits.
+        /// </summary>
+        private bool CanFormatApart(SearchBatch batch)
+        {
+            if (_holdAutoHeading || _useHeading || _flushEachLine)
+            {
+                return false;
+            }
+
+            if (_format != OutputFormat.Text || _presentation.Report != ReportMode.Matches)
+            {
+                return false;
+            }
+
+            return batch.RawBody != null || batch.Matches.Count > 0;
+        }
+
+        private void BufferRawRows(string path, byte[] body, List<RawLine> rows, System.Buffers.ArrayBufferWriter<byte> target)
+        {
+            if (_format != OutputFormat.Text || rows.Count == 0)
+            {
+                return;
+            }
+
+            var includePath = _presentation.WithFilename && !_useHeading;
+            var shownPath = includePath ? path : null;
+            var bytes = body.AsSpan();
+            byte[]? pathBytes = null;
+            if (shownPath != null)
+            {
+                pathBytes = new byte[shownPath.Length];
+                for (var i = 0; i < shownPath.Length; i++)
+                {
+                    pathBytes[i] = (byte)shownPath[i];
+                }
+            }
+
+            foreach (var row in rows)
+            {
+                TextLayout.WriteRawRecord(
+                    target,
+                    bytes.Slice(row.Start, row.Length),
+                    shownPath,
+                    _presentation.LineNumbers ? row.Line : null,
+                    _presentation.Column ? row.Column : null,
+                    _presentation.NullPaths,
+                    pathBytes ?? ReadOnlySpan<byte>.Empty);
+            }
+        }
+
+        private void PublishText(StringBuilder sink)
+        {
+            if (sink.Length == 0)
+            {
+                return;
+            }
+
+            lock (_write)
+            {
+                // A raw file may still be sitting in the shared block. It was accepted
+                // earlier, so its bytes have to leave before this file.
+                FlushRaw();
+                foreach (var chunk in sink.GetChunks())
+                {
+                    Console.Out.Write(chunk.Span);
+                }
+
+                Console.Out.Flush();
+            }
+
+            sink.Clear();
+        }
+
+        private void PublishRaw(System.Buffers.ArrayBufferWriter<byte> local)
+        {
+            var span = local.WrittenSpan;
+            if (span.IsEmpty)
+            {
+                return;
+            }
+
+            lock (_write)
+            {
+                if (span.Length >= RawFlush)
+                {
+                    FlushRaw();
+                    Stdout.WriteBytes(span);
+                }
+                else
+                {
+                    span.CopyTo(_raw.GetSpan(span.Length));
+                    _raw.Advance(span.Length);
+                    if (_raw.WrittenCount >= RawFlush)
+                    {
+                        FlushRaw();
+                    }
+                }
+            }
+
+            local.Clear();
+        }
+
+        private static StringBuilder RentSink() => _localSink ??= new StringBuilder(SinkFlush);
+
+        private static System.Buffers.ArrayBufferWriter<byte> RentRaw() =>
+            _localRaw ??= new System.Buffers.ArrayBufferWriter<byte>(RawFlush);
     }
 }
