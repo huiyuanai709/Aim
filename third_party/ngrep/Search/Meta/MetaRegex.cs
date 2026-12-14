@@ -64,6 +64,17 @@ internal sealed class MetaRegex
     /// </summary>
     public bool Utf8Safe => _fast is LiteralGapProgram;
 
+    /// <summary>A same-line literal gap. Null when the dot matches newline.</summary>
+    public LiteralGapProgram? LineGap => _fast is LiteralGapProgram gap && !gap.DotAll ? gap : null;
+
+    /// <summary>
+    /// <c>-l</c> can search before the full-file ASCII scan. A class sequence miss
+    /// reads the whole file either way, and scanning it cold is slower than the
+    /// ASCII pass warming the bytes first. A boundary or a literal gap often hits
+    /// early and would otherwise fault every page of a large map.
+    /// </summary>
+    public bool StopBeforeAsciiScan => _fast is LiteralGapProgram or ClassBoundaryProgram;
+
     public bool TryCountLines(ReadOnlySpan<byte> text, bool allowNewline, int limit, out int lines)
     {
         if (_fast is ClassBoundaryProgram boundary)

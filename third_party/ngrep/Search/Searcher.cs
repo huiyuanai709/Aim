@@ -167,6 +167,20 @@ internal sealed class SearchQuery
 internal sealed class SearchEvents
 {
     public Action<SearchBatch>? Batch { get; init; }
+
+    /// <summary>
+    /// When true, the parallel scheduler holds one lock for the whole batch callback.
+    /// Quiet and match streaming set this false. Quiet then takes no lock: the counters
+    /// are atomic and the callback writes nothing. Match streaming formats on the worker
+    /// and locks only to write that file's buffer.
+    /// </summary>
+    public bool SerializeBatch { get; init; } = true;
+
+    /// <summary>
+    /// Called once before parallel workers start when <see cref="SerializeBatch"/> is false.
+    /// Match streaming uses this to switch the writer to per-worker buffers.
+    /// </summary>
+    public Action? BeginConcurrent { get; init; }
 }
 
 internal readonly struct SearchBatch
@@ -306,38 +320,7 @@ internal static class Searcher
         return Finish(matches, workers: 1, without, tally, clock);
     }
 
-    private static int ResolveWorkers(SearchQuery query)
-    {
-        if (query.MaxDegreeOfParallelism < 0)
-        {
-            throw new ArgumentException("--threads must be a positive integer.");
-        }
-
-        if (query.MaxDegreeOfParallelism > 0)
-        {
-            return query.MaxDegreeOfParallelism;
-        }
-
-        var env = Environment.GetEnvironmentVariable("NGREP_THREADS");
-        var name = "NGREP_THREADS";
-        if (string.IsNullOrWhiteSpace(env))
-        {
-            env = Environment.GetEnvironmentVariable("NETGREP_THREADS");
-            name = "NETGREP_THREADS";
-        }
-
-        if (!string.IsNullOrWhiteSpace(env))
-        {
-            if (!int.TryParse(env, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var parsed) || parsed < 1)
-            {
-                throw new ArgumentException($"{name} must be a positive integer.");
-            }
-
-            return parsed;
-        }
-
-        return Math.Max(1, Environment.ProcessorCount);
-    }
+    private static int ResolveWorkers(SearchQuery query) => WorkerCount.Resolve(query.MaxDegreeOfParallelism);
 
     private static async Task<SearchOutcome> ScanAndFinish(
         string start,
@@ -387,10 +370,17 @@ internal static class Searcher
         var stopOnMatch = plan.Report == ReportMode.Quiet && plan.StopAtFirst;
         ConfirmFile Show(ConfirmFile file) =>
             new(file.FullPath, DisplayPath(query.DisplayRoot, file.RelativePath, rootIsFile: false));
-        if (stream != null && !stopOnMatch)
+        if (stream != null)
         {
-            // Do not list or sort the tree before reading. Hits print as each file is
-            // confirmed, while later directories are still being walked.
+            // The work queue lists and reads on the same workers. Quiet used to take the
+            // single-producer channel instead, which made a full-tree miss much slower than
+            // the same miss printed as a dump. stopOnMatch still ends the walk at the first hit.
+            var events = query.Events!;
+            if (degree > 1 && !events.SerializeBatch)
+            {
+                events.BeginConcurrent?.Invoke();
+            }
+
             await AsyncScheduler.EmitScan(
                 start,
                 stats,
@@ -403,7 +393,9 @@ internal static class Searcher
                 cancellation,
                 (file, local, token) => TryCollectAsync(Show(file), plan, local, stats, filesWithoutMatch: null, tally, token),
                 (file, matches, result) => stream.Accept(new EmitJob(Show(file)), matches, result),
-                query.EmitEmptyFiles);
+                query.EmitEmptyFiles,
+                stopOnMatch,
+                events.SerializeBatch);
             return new ScanResult([], degree, null, stream);
         }
 
@@ -489,7 +481,7 @@ internal static class Searcher
         }
 
         BeforeConfirm?.Invoke(file.RelativePath);
-        var stop = ByteConfirm.ArmFresh(plan);
+        var stop = ByteConfirm.ArmFresh(plan) ?? GapEarlyStop.TryArm(plan);
         try
         {
             using var read = TextFiles.Read(file.FullPath, stop, plan.SearchBinary, cancellation);
@@ -526,6 +518,7 @@ internal static class Searcher
         finally
         {
             ByteConfirm.Disarm();
+            GapEarlyStop.Disarm();
         }
     }
 
@@ -832,14 +825,17 @@ internal static class Searcher
     private sealed class StreamCount
     {
         private readonly SearchEvents _events;
+        private int _matchCount;
+        private int _lines;
+        private int _without;
 
         public StreamCount(SearchEvents events) => _events = events;
 
-        public int MatchCount { get; private set; }
+        public int MatchCount => Volatile.Read(ref _matchCount);
 
-        public int Lines { get; private set; }
+        public int Lines => Volatile.Read(ref _lines);
 
-        public int Without { get; private set; }
+        public int Without => Volatile.Read(ref _without);
 
         public void AcceptFile(string path, List<SearchMatch> matches, ConfirmResult result) =>
             Accept(new EmitJob(new ConfirmFile("", path)), matches, result);
@@ -855,12 +851,12 @@ internal static class Searcher
             var matched = result.Matched;
             if (examined && !matched)
             {
-                Without++;
+                Interlocked.Increment(ref _without);
             }
 
             var counted = result.Lines >= 0 ? result.Lines : CountMatchedLines(matches);
-            MatchCount += matches.Count > 0 ? matches.Count : counted;
-            Lines += counted;
+            Interlocked.Add(ref _matchCount, matches.Count > 0 ? matches.Count : counted);
+            Interlocked.Add(ref _lines, counted);
             _events.Batch?.Invoke(new SearchBatch
             {
                 Path = job.File.RelativePath,
@@ -992,6 +988,46 @@ internal static class Searcher
 
         var column = left.Column.CompareTo(right.Column);
         return column != 0 ? column : left.Text.Length.CompareTo(right.Text.Length);
+    }
+}
+
+/// <summary>
+/// <c>-j</c> when it is set. Zero uses <c>NGREP_THREADS</c>, then <c>NETGREP_THREADS</c>,
+/// then <see cref="Environment.ProcessorCount"/>. Shared by content search and <c>--files</c>.
+/// </summary>
+internal static class WorkerCount
+{
+    public static int Resolve(int requested)
+    {
+        if (requested < 0)
+        {
+            throw new ArgumentException("--threads must be a positive integer.");
+        }
+
+        if (requested > 0)
+        {
+            return requested;
+        }
+
+        var env = Environment.GetEnvironmentVariable("NGREP_THREADS");
+        var name = "NGREP_THREADS";
+        if (string.IsNullOrWhiteSpace(env))
+        {
+            env = Environment.GetEnvironmentVariable("NETGREP_THREADS");
+            name = "NETGREP_THREADS";
+        }
+
+        if (!string.IsNullOrWhiteSpace(env))
+        {
+            if (!int.TryParse(env, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var parsed) || parsed < 1)
+            {
+                throw new ArgumentException($"{name} must be a positive integer.");
+            }
+
+            return parsed;
+        }
+
+        return Math.Max(1, Environment.ProcessorCount);
     }
 }
 

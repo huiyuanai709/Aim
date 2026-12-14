@@ -110,7 +110,9 @@ internal static class AsyncScheduler
         CancellationToken cancellation,
         Func<ConfirmFile, List<SearchMatch>, CancellationToken, ValueTask<ConfirmResult>> collect,
         Action<ConfirmFile, List<SearchMatch>, ConfirmResult> onFile,
-        bool emitEmpty = true)
+        bool emitEmpty = true,
+        bool stopOnMatch = false,
+        bool serializeEmit = true)
     {
         cancellation.ThrowIfCancellationRequested();
         var root = TreeWalker.CreateRoot(walkRoot, policy);
@@ -118,11 +120,11 @@ internal static class AsyncScheduler
         root = TreeWalker.Start(root, options);
         if (workers <= 1)
         {
-            await EmitSequential(root, options, stats, filter, cancellation, collect, onFile);
+            await EmitSequential(root, options, stats, filter, cancellation, collect, onFile, emitEmpty, stopOnMatch);
             return;
         }
 
-        await EmitParallel(root, options, stats, filter, workers, cancellation, collect, onFile, emitEmpty);
+        await EmitParallel(root, options, stats, filter, workers, cancellation, collect, onFile, emitEmpty, stopOnMatch, serializeEmit);
     }
 
     private static async Task EmitSequential(
@@ -132,7 +134,9 @@ internal static class AsyncScheduler
         PathFilter filter,
         CancellationToken cancellation,
         Func<ConfirmFile, List<SearchMatch>, CancellationToken, ValueTask<ConfirmResult>> collect,
-        Action<ConfirmFile, List<SearchMatch>, ConfirmResult> onFile)
+        Action<ConfirmFile, List<SearchMatch>, ConfirmResult> onFile,
+        bool emitEmpty,
+        bool stopOnMatch)
     {
         var stack = new Stack<WalkDir>();
         stack.Push(root);
@@ -154,7 +158,16 @@ internal static class AsyncScheduler
                 var local = new List<SearchMatch>();
                 var confirm = new ConfirmFile(file.FullPath, file.RelativePath);
                 var result = await collect(confirm, local, cancellation);
-                onFile(confirm, local, result);
+                var printable = result.Matched || result.Lines > 0 || result.RawBody != null || local.Count > 0;
+                if (emitEmpty || printable)
+                {
+                    onFile(confirm, local, result);
+                }
+
+                if (stopOnMatch && printable)
+                {
+                    return;
+                }
             }
 
             for (var i = children.Count - 1; i >= 0; i--)
@@ -173,7 +186,9 @@ internal static class AsyncScheduler
         CancellationToken cancellation,
         Func<ConfirmFile, List<SearchMatch>, CancellationToken, ValueTask<ConfirmResult>> collect,
         Action<ConfirmFile, List<SearchMatch>, ConfirmResult> onFile,
-        bool emitEmpty)
+        bool emitEmpty,
+        bool stopOnMatch,
+        bool serializeEmit)
     {
         using var queue = new WorkQueue();
         using var registration = cancellation.UnsafeRegister(static state => ((WorkQueue)state!).Stop(), queue);
@@ -183,15 +198,52 @@ internal static class AsyncScheduler
             return;
         }
 
-        var emitGate = new object();
-        var tasks = new Task[workers];
-        for (var i = 0; i < workers; i++)
+        // Match output formats on the worker and locks only while writing that file.
+        // Quiet counts with atomics and does not take a lock. Other callbacks still
+        // share one lock across the whole callback, which is what keeps a hand-written
+        // batch delegate single-threaded.
+        var emitGate = serializeEmit ? new object() : null;
+        // A quiet hit is a short search. One worker runs on this thread so the first
+        // directory is listed without waiting for the pool. The others still run, so a
+        // full-tree miss keeps the parallel walk.
+        void Worker()
         {
-            tasks[i] = Task.Run(() =>
-            {
                 var files = new List<WalkedFile>(32);
                 var children = new List<WalkDir>(8);
                 var local = new List<SearchMatch>(4);
+
+                bool Scan(ConfirmFile file)
+                {
+                    local.Clear();
+                    var pending = collect(file, local, cancellation);
+                    var result = pending.IsCompletedSuccessfully
+                        ? pending.Result
+                        : pending.AsTask().GetAwaiter().GetResult();
+                    var printable = result.Matched || result.Lines > 0 || result.RawBody != null || local.Count > 0;
+                    if (emitEmpty || printable)
+                    {
+                        if (emitGate != null)
+                        {
+                            lock (emitGate)
+                            {
+                                onFile(file, local, result);
+                            }
+                        }
+                        else
+                        {
+                            onFile(file, local, result);
+                        }
+                    }
+
+                    if (stopOnMatch && printable)
+                    {
+                        queue.Stop();
+                        return false;
+                    }
+
+                    return true;
+                }
+
                 try
                 {
                     while (queue.Take(out var work))
@@ -206,19 +258,7 @@ internal static class AsyncScheduler
 
                             if (work.IsFile)
                             {
-                                local.Clear();
-                                var pending = collect(work.File, local, cancellation);
-                                var result = pending.IsCompletedSuccessfully
-                                    ? pending.Result
-                                    : pending.AsTask().GetAwaiter().GetResult();
-                                var printable = result.Matched || result.Lines > 0 || result.RawBody != null || local.Count > 0;
-                                if (emitEmpty || printable)
-                                {
-                                    lock (emitGate)
-                                    {
-                                        onFile(work.File, local, result);
-                                    }
-                                }
+                                Scan(work.File);
                             }
                             else
                             {
@@ -230,6 +270,11 @@ internal static class AsyncScheduler
                                         queue.Stop();
                                         break;
                                     }
+                                }
+
+                                if (queue.Halted)
+                                {
+                                    continue;
                                 }
 
                                 foreach (var file in files)
@@ -265,12 +310,26 @@ internal static class AsyncScheduler
                 {
                     queue.Fail(ex);
                 }
-            }, CancellationToken.None);
+        }
+
+        var inline = stopOnMatch && workers > 1;
+        var tasks = new Task[inline ? workers - 1 : workers];
+        for (var i = 0; i < tasks.Length; i++)
+        {
+            tasks[i] = Task.Run(Worker);
+        }
+
+        if (inline)
+        {
+            Worker();
         }
 
         try
         {
-            await Task.WhenAll(tasks);
+            if (tasks.Length > 0)
+            {
+                await Task.WhenAll(tasks);
+            }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {

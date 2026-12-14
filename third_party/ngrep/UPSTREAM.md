@@ -4,9 +4,9 @@ Vendored from [huiyuanai709/ngrep](https://github.com/huiyuanai709/ngrep).
 
 | | |
 |---|---|
-| Version | 0.23.0 |
-| Commit | `73e20c17e359b027eb4c101c2b38ea2115e7c2e8` |
-| Date | 2026-12-11 |
+| Version | 0.24.0 |
+| Commit | `ff3367511df7cb20f9f32b0eb7f943198d3fe2aa` |
+| Date | 2026-12-14 |
 | Tree | `src/Ngrep` copied to this directory |
 
 Copyright (c) huiyuanai709.
@@ -28,6 +28,10 @@ Aim keeps one binary per RID (`win-x64`, `linux-x64`, `osx-arm64`, `osx-x64`).
 The SIMD methods in this tree already branch on `Sse2.IsSupported`,
 `Avx2.IsSupported`, `Avx512BW.IsSupported`, and `Vector128.IsHardwareAccelerated`.
 Aim does not set `IlcInstructionSet`, so those checks stay runtime checks.
+
+This library sets `<Features>runtime-async=on</Features>`, the same Roslyn switch as
+that upstream commit. SDK 11.0.100 passes it to `csc` as `-features:`. That does
+not turn this project into an executable, and it does not add the Satori GC SDK.
 
 `Program.cs` is upstream's executable host (thread-pool floor, UTF-8 stdout).
 Aim's entry point does not call it. `aim search` calls `Ngrep.Cli.NgrepCli.Run`.

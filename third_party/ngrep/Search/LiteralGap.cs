@@ -16,6 +16,9 @@ internal sealed class LiteralGapProgram : ByteProgram
     private readonly bool _lazy;
     private readonly bool _dotAll;
     private readonly bool _ignoreCase;
+
+    /// <summary>The dot matches newline, so a match can cross the read boundary. Early stop stays off.</summary>
+    public bool DotAll => _dotAll;
     private readonly byte[] _suffixBytes;
     private readonly SimdLiteralScanner _prefix;
     private readonly SimdLiteralScanner _suffix;
@@ -320,6 +323,45 @@ internal sealed class LiteralGapProgram : ByteProgram
         return index >= 0;
     }
 
+    /// <summary>
+    /// First match at or after <paramref name="from"/>. <paramref name="text"/> must be a
+    /// prefix of complete lines (or the whole file at EOF). The dot-all shape is not used here.
+    /// </summary>
+    public bool TryFindFrom(ReadOnlySpan<byte> text, ref int from, out int index, out int length)
+    {
+        index = 0;
+        length = 0;
+        if (_dotAll || from < 0)
+        {
+            return false;
+        }
+
+        while (from <= text.Length - _prefixLength)
+        {
+            var rel = _prefix.IndexOfAny(text[from..]);
+            if (rel < 0)
+            {
+                from = text.Length;
+                return false;
+            }
+
+            var start = from + rel;
+            if (!TryMatch(text, start, allowNewline: false, out var end))
+            {
+                var newline = text[start..].IndexOf((byte)'\n');
+                from = newline < 0 ? text.Length : start + newline + 1;
+                continue;
+            }
+
+            index = start;
+            length = end - start;
+            from = end > start ? end : start + 1;
+            return true;
+        }
+
+        return false;
+    }
+
     private static int LineEnd(ReadOnlySpan<byte> text, int start)
     {
         var rel = text[start..].IndexOf((byte)'\n');
@@ -350,6 +392,143 @@ internal sealed class LiteralGapProgram : ByteProgram
             lineStart = scanned + gap + 1;
             scanned = lineStart;
             line++;
+        }
+    }
+}
+
+/// <summary>
+/// Stops a <c>-l</c> / <c>-q</c> read of <c>foo.*bar</c> once a complete line matches.
+/// The same thread confirms the file, and <see cref="TryTake"/> reports that result so
+/// the bytes are not scanned again. A dot that matches newline is not armed.
+/// </summary>
+internal static class GapEarlyStop
+{
+    [ThreadStatic]
+    private static State? _state;
+
+    public static ReadStop? TryArm(MatchPlan plan)
+    {
+        if (!plan.StopAtFirst || plan.Word || plan.WantsContext || plan.Metas is not { Length: 1 })
+        {
+            return null;
+        }
+
+        if (plan.Metas[0].LineGap is not { } gap)
+        {
+            return null;
+        }
+
+        var state = _state ??= new State();
+        state.Arm(gap);
+        return state.OnRead;
+    }
+
+    /// <summary>
+    /// True when this thread's read already finished the file. <paramref name="hit"/> is
+    /// false for a completed miss. False when the read did not run this stop, or it only
+    /// saw a prefix (a large file was mapped and still needs a full confirm).
+    /// </summary>
+    public static bool TryTake(out int index, out int length, out bool hit)
+    {
+        index = 0;
+        length = 0;
+        hit = false;
+        var state = _state;
+        if (state == null || !state.Active)
+        {
+            return false;
+        }
+
+        state.Active = false;
+        if (!state.Done)
+        {
+            return false;
+        }
+
+        hit = state.Hit;
+        index = state.Index;
+        length = state.Length;
+        return true;
+    }
+
+    public static void Disarm()
+    {
+        if (_state != null)
+        {
+            _state.Active = false;
+        }
+    }
+
+    private sealed class State
+    {
+        private LiteralGapProgram? _gap;
+        private int _scan;
+        private int _bom;
+        private bool _bomChecked;
+
+        public State() => OnRead = Read;
+
+        public ReadStop OnRead { get; }
+
+        public bool Active { get; set; }
+
+        public bool Done { get; private set; }
+
+        public bool Hit { get; private set; }
+
+        public int Index { get; private set; }
+
+        public int Length { get; private set; }
+
+        public void Arm(LiteralGapProgram gap)
+        {
+            _gap = gap;
+            _scan = 0;
+            _bom = 0;
+            _bomChecked = false;
+            Active = true;
+            Done = false;
+            Hit = false;
+            Index = 0;
+            Length = 0;
+        }
+
+        private bool Read(ReadOnlySpan<byte> span, bool endOfFile)
+        {
+            if (!Active || Done || _gap == null)
+            {
+                return Done && Hit;
+            }
+
+            if (!_bomChecked)
+            {
+                _bom = TextFiles.Utf8BomLength(span);
+                _scan = _bom;
+                _bomChecked = true;
+            }
+
+            var end = endOfFile ? span.Length : CompleteEnd(span);
+            if (end > _scan && _gap.TryFindFrom(span[..end], ref _scan, out var index, out var length))
+            {
+                Hit = true;
+                Index = index - _bom;
+                Length = length;
+                Done = true;
+                return true;
+            }
+
+            if (endOfFile)
+            {
+                Done = true;
+            }
+
+            return false;
+        }
+
+        private static int CompleteEnd(ReadOnlySpan<byte> span)
+        {
+            var newline = span.LastIndexOf((byte)'\n');
+            return newline < 0 ? 0 : newline + 1;
         }
     }
 }

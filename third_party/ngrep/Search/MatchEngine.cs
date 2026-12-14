@@ -352,10 +352,55 @@ internal sealed class MatchPlan
         }
 
         bytes = bytes[TextFiles.Utf8BomLength(bytes)..];
-        var ascii = Ascii.IsValid(bytes);
-        if (!ascii && (plan.Word || plan.Metas.Length != 1 || !plan.Metas[0].Utf8Safe || !System.Text.Unicode.Utf8.IsValid(bytes)))
+        if (GapEarlyStop.TryTake(out var earlyIndex, out var earlyLength, out var earlyHit))
         {
-            return false;
+            if (!earlyHit)
+            {
+                matched = false;
+                return true;
+            }
+
+            var early = new List<Hit>(1) { new Hit(earlyIndex, earlyLength, "") };
+            if (!EmitByteHits(bytes, relativePath, early, matches, plan.MaxCount, raw, plan.NeedLineText))
+            {
+                return false;
+            }
+
+            matched = true;
+            return true;
+        }
+
+        // -l and -q stop at the first hit. Scanning the whole file for ASCII first
+        // faults every page of a large map before that search can return. A miss, or a
+        // non-ASCII prefix, still falls back when the byte engine is not UTF-8 safe.
+        var deferAscii = plan.StopAtFirst && plan.Metas.Length == 1 && !plan.Word && plan.Metas[0].StopBeforeAsciiScan;
+        // Small files are cheaper to classify up front: the ASCII scan warms the bytes
+        // for the matcher, and a miss has to read them anyway. Large maps still search
+        // first so -l can stop without faulting the rest of the file.
+        if (deferAscii && !plan.Metas[0].Utf8Safe && bytes.Length < TextFiles.MmapThreshold)
+        {
+            deferAscii = false;
+        }
+
+        var ascii = false;
+        if (deferAscii && !plan.Metas[0].Utf8Safe)
+        {
+            // A non-ASCII byte in the first 8 KiB makes the ASCII byte engine the wrong
+            // one. IsValid stops at that byte, so the class scan does not run first.
+            var probe = bytes.Length < TextFiles.BinaryProbeLength ? bytes.Length : TextFiles.BinaryProbeLength;
+            if (probe > 0 && !Ascii.IsValid(bytes[..probe]))
+            {
+                return false;
+            }
+        }
+
+        if (!deferAscii)
+        {
+            ascii = Ascii.IsValid(bytes);
+            if (!ascii && (plan.Word || plan.Metas.Length != 1 || !plan.Metas[0].Utf8Safe || !System.Text.Unicode.Utf8.IsValid(bytes)))
+            {
+                return false;
+            }
         }
 
         // The file is ASCII, so a later per-line check would only repeat that scan.
@@ -439,8 +484,33 @@ internal sealed class MatchPlan
 
         if (hits!.Count == 0)
         {
+            if (deferAscii && !plan.Metas[0].Utf8Safe && !Ascii.IsValid(bytes))
+            {
+                return false;
+            }
+
             matched = false;
             return true;
+        }
+
+        if (deferAscii && !plan.Metas[0].Utf8Safe)
+        {
+            var end = 0;
+            foreach (var hit in hits)
+            {
+                var hitEnd = hit.Index + hit.Length;
+                if (hitEnd > end)
+                {
+                    end = hitEnd;
+                }
+            }
+
+            if ((uint)end > (uint)bytes.Length || !Ascii.IsValid(bytes[..end]))
+            {
+                return false;
+            }
+
+            ascii = true;
         }
 
         var before = matches.Count;
