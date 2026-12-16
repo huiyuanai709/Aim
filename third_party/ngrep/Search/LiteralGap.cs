@@ -182,7 +182,7 @@ internal sealed class LiteralGapProgram : ByteProgram
                 column = 1 + System.Text.Encoding.UTF8.GetCharCount(prefix);
             }
 
-            raw.Add(text[lineStart..textEnd], line, column);
+            raw.Add(text[lineStart..textEnd], line, column, lineStart);
             if (newline < 0)
             {
                 return true;

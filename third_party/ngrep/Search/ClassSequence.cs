@@ -155,7 +155,7 @@ internal sealed class ClassSequenceProgram : ByteProgram
                 textEnd--;
             }
 
-            raw.Add(text[lineStart..textEnd], line, at - lineStart + 1);
+            raw.Add(text[lineStart..textEnd], line, at - lineStart + 1, lineStart);
             if (newline < 0)
             {
                 return true;

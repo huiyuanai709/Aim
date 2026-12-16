@@ -623,7 +623,7 @@ internal sealed class ClassBoundaryProgram : ByteProgram
             textEnd--;
         }
 
-        raw.Add(text[lineStart..textEnd], lineNo, start - lineStart + 1);
+        raw.Add(text[lineStart..textEnd], lineNo, start - lineStart + 1, lineStart);
         if (rel < 0)
         {
             lineStart = text.Length;
@@ -1100,7 +1100,7 @@ internal sealed class ClassBoundaryProgram : ByteProgram
                 textEnd--;
             }
 
-            _raw.Add(text[_lineStart..textEnd], _lineNo, start - _lineStart + 1);
+            _raw.Add(text[_lineStart..textEnd], _lineNo, start - _lineStart + 1, _lineStart);
             if (rel < 0)
             {
                 _lineStart = text.Length;

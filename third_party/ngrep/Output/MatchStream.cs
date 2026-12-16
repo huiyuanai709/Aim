@@ -1,3 +1,5 @@
+using System.Buffers;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using Ngrep.Search;
@@ -82,7 +84,7 @@ internal static partial class MachineOutput
             {
                 // Rows were prepared from the file bytes; print them here, on this thread, so
                 // the order matches the decoded path.
-                WriteRawRows(batch.Path, batch.RawBody, batch.RawRows ?? []);
+                WriteRawFile(batch.Path, batch.RawBody, CollectionsMarshal.AsSpan(batch.RawRows));
                 return;
             }
 
@@ -98,7 +100,7 @@ internal static partial class MachineOutput
 
                     return;
                 case ReportMode.FilesWithMatches:
-                    if (batch.Matches.Count > 0)
+                    if (batch.Matched || batch.Matches.Count > 0)
                     {
                         Paths(batch);
                     }
@@ -201,6 +203,12 @@ internal static partial class MachineOutput
             switch (_format)
             {
                 case OutputFormat.Text:
+                    if (!_presentation.Color)
+                    {
+                        AppendPath(path);
+                        return;
+                    }
+
                     TextLayout.WriteFilePath(path, _presentation);
                     break;
                 case OutputFormat.Ndjson:
@@ -272,6 +280,18 @@ internal static partial class MachineOutput
             switch (_format)
             {
                 case OutputFormat.Text:
+                    if (!_presentation.Color && !_flushEachLine)
+                    {
+                        if (_presentation.WithFilename)
+                        {
+                            _sink.Append(path).Append(_presentation.NullPaths ? '\0' : ':');
+                        }
+
+                        _sink.Append(count).Append(Console.Out.NewLine);
+                        MaybeFlushSink();
+                        return;
+                    }
+
                     TextLayout.WriteCount(path, count, _presentation);
                     break;
                 case OutputFormat.Ndjson:
@@ -301,26 +321,17 @@ internal static partial class MachineOutput
                 lines.Add(match.Line);
             }
 
-            switch (_format)
+            if (_format != OutputFormat.RgJson)
             {
-                case OutputFormat.Text:
-                    TextLayout.WriteCount(path, lines.Count, _presentation);
-                    break;
-                case OutputFormat.Ndjson:
-                    Console.WriteLine(CountJson(path, lines.Count));
-                    break;
-                case OutputFormat.Json:
-                    JsonValue(CountJson(path, lines.Count));
-                    break;
-                case OutputFormat.RgJson:
-                    WriteRgBegin(path);
-                    WriteRgEnd(path, matches.Count, lines.Count);
-                    _rgFiles++;
-                    _rgMatches += matches.Count;
-                    _rgLines += lines.Count;
-                    break;
+                CountOnly(path, lines.Count);
+                return;
             }
 
+            WriteRgBegin(path);
+            WriteRgEnd(path, matches.Count, lines.Count);
+            _rgFiles++;
+            _rgMatches += matches.Count;
+            _rgLines += lines.Count;
             Console.Out.Flush();
         }
 
@@ -353,8 +364,11 @@ internal static partial class MachineOutput
             Console.Out.Flush();
         }
 
-        private void WriteTextFile(IReadOnlyList<SearchMatch> matches) =>
+        private void WriteTextFile(IReadOnlyList<SearchMatch> matches)
+        {
+            FlushRaw();
             WriteTextInto(matches, _sink, flush: true);
+        }
 
         /// <summary>
         /// Formats one file into <paramref name="target"/>. The single-threaded writer
@@ -516,43 +530,47 @@ internal static partial class MachineOutput
             _sink.Clear();
         }
 
-        /// <summary>
-        /// Prints prepared rows from their UTF-8 bodies. A row is the same prefix the string
-        /// path writes plus the original bytes, so no decode or re-encode happens.
-        /// </summary>
-        private void WriteRawRows(string path, byte[] body, List<RawLine> rows)
+        /// <summary>All ranges are consumed synchronously while the input bytes are still valid.</summary>
+        public void WriteRawFile(string path, ReadOnlySpan<byte> body, ReadOnlySpan<RawLine> rows)
         {
-            if (_format != OutputFormat.Text || rows.Count == 0)
+            if (_format != OutputFormat.Text || rows.IsEmpty)
             {
                 return;
             }
 
-            EnsureHeading(path);
-            var includePath = _presentation.WithFilename && !_useHeading;
-            var shownPath = includePath ? path : null;
-            var bytes = body.AsSpan();
-            // The path is the same on every row of this file. Encode it once.
-            byte[]? pathBytes = null;
-            if (shownPath != null)
+            // Large files can otherwise leave a full output copy on every pool
+            // thread. Stream them through the shared block under the file lock.
+            if (Volatile.Read(ref _concurrent) != 0 && !_holdAutoHeading && !_useHeading && !_flushEachLine
+                && rows.Length <= 4096 && body.Length <= 2 * 1024 * 1024)
             {
-                pathBytes = new byte[shownPath.Length];
-                for (var i = 0; i < shownPath.Length; i++)
-                {
-                    pathBytes[i] = (byte)shownPath[i];
-                }
+                var local = RentRaw();
+                local.ResetWrittenCount();
+                WriteRawRows(path, body, rows, local, flush: false);
+                PublishRaw(local);
+                return;
             }
 
+            lock (_write)
+            {
+                EnsureHeading(path);
+                WriteRawRows(path, body, rows, _raw, flush: true);
+            }
+        }
+
+        private void WriteRawRows(string path, ReadOnlySpan<byte> body, ReadOnlySpan<RawLine> rows,
+            ArrayBufferWriter<byte> target, bool flush)
+        {
+            var pathBytes = _presentation.WithFilename && !_useHeading ? Encoding.UTF8.GetBytes(path) : null;
             foreach (var row in rows)
             {
                 TextLayout.WriteRawRecord(
-                    _raw,
-                    bytes.Slice(row.Start, row.Length),
-                    shownPath,
+                    target,
+                    body.Slice(row.Start, row.Length),
+                    pathBytes,
                     _presentation.LineNumbers ? row.Line : null,
                     _presentation.Column ? row.Column : null,
-                    _presentation.NullPaths,
-                    pathBytes ?? ReadOnlySpan<byte>.Empty);
-                if (_flushEachLine || _raw.WrittenCount >= RawFlush)
+                    _presentation.NullPaths);
+                if (flush && (_flushEachLine || target.WrittenCount >= RawFlush))
                 {
                     FlushRaw();
                 }
@@ -567,7 +585,7 @@ internal static partial class MachineOutput
             }
 
             Stdout.WriteBytes(_raw.WrittenSpan);
-            _raw.Clear();
+            _raw.ResetWrittenCount();
         }
 
         private void EnsureHeading(string path)
@@ -738,10 +756,7 @@ internal static partial class MachineOutput
 
             if (batch.RawBody != null)
             {
-                var raw = RentRaw();
-                raw.Clear();
-                BufferRawRows(batch.Path, batch.RawBody, batch.RawRows ?? [], raw);
-                PublishRaw(raw);
+                WriteRawFile(batch.Path, batch.RawBody, CollectionsMarshal.AsSpan(batch.RawRows));
                 return;
             }
 
@@ -768,39 +783,6 @@ internal static partial class MachineOutput
             }
 
             return batch.RawBody != null || batch.Matches.Count > 0;
-        }
-
-        private void BufferRawRows(string path, byte[] body, List<RawLine> rows, System.Buffers.ArrayBufferWriter<byte> target)
-        {
-            if (_format != OutputFormat.Text || rows.Count == 0)
-            {
-                return;
-            }
-
-            var includePath = _presentation.WithFilename && !_useHeading;
-            var shownPath = includePath ? path : null;
-            var bytes = body.AsSpan();
-            byte[]? pathBytes = null;
-            if (shownPath != null)
-            {
-                pathBytes = new byte[shownPath.Length];
-                for (var i = 0; i < shownPath.Length; i++)
-                {
-                    pathBytes[i] = (byte)shownPath[i];
-                }
-            }
-
-            foreach (var row in rows)
-            {
-                TextLayout.WriteRawRecord(
-                    target,
-                    bytes.Slice(row.Start, row.Length),
-                    shownPath,
-                    _presentation.LineNumbers ? row.Line : null,
-                    _presentation.Column ? row.Column : null,
-                    _presentation.NullPaths,
-                    pathBytes ?? ReadOnlySpan<byte>.Empty);
-            }
         }
 
         private void PublishText(StringBuilder sink)
@@ -852,7 +834,7 @@ internal static partial class MachineOutput
                 }
             }
 
-            local.Clear();
+            local.ResetWrittenCount();
         }
 
         private static StringBuilder RentSink() => _localSink ??= new StringBuilder(SinkFlush);

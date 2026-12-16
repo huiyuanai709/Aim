@@ -1629,6 +1629,8 @@ internal sealed class LiteralProgram : ByteProgram
     private readonly byte[] _needle;
     private readonly SimdLiteralScanner _scanner;
 
+    internal SimdLiteralScanner Scanner => _scanner;
+
     public LiteralProgram(byte[] needle, bool ignoreCase)
     {
         _needle = needle;
@@ -1664,6 +1666,8 @@ internal sealed class LiteralAltProgram : ByteProgram
     private readonly byte[][] _needles;
     private readonly SimdLiteralScanner _any;
     private readonly bool _ignoreCase;
+
+    internal SimdLiteralScanner Scanner => _any;
 
     public LiteralAltProgram(byte[][] needles, bool ignoreCase)
     {
@@ -1746,6 +1750,11 @@ internal sealed class ClassRunProgram : ByteProgram
     }
 
     public bool IncludesNewline { get; }
+
+    // A single member proves a match for [class], [class]+ and [class]{1,n}.
+    internal bool SingleByteSuffices => _min == 1 && !IncludesNewline;
+
+    internal int NextMember(ReadOnlySpan<byte> text, int from) => _finder.Next(text, from);
 
     public override void Collect(ReadOnlySpan<byte> text, bool allowNewline, bool stopAtFirst, List<ByteMatch> hits)
     {
@@ -2640,6 +2649,32 @@ internal sealed class SequenceProgram : ByteProgram
         _atoms = atoms;
         _ignoreCase = ignoreCase;
         _prefix = SimdLiteralScanner.Create([atoms[0].Literal!], ignoreCase);
+        IsLineLocal = Array.TrueForAll(atoms, static atom =>
+            !atom.IncludesNewline && !(atom.Literal?.Contains((byte)'\n') ?? false));
+    }
+
+    internal bool IsLineLocal { get; }
+
+    internal int NextMatch(ReadOnlySpan<byte> text, int from)
+    {
+        while (from < text.Length)
+        {
+            var rel = _prefix.IndexOfAny(text[from..]);
+            if (rel < 0)
+            {
+                break;
+            }
+
+            var index = from + rel;
+            if (MatchAt(text, index, out _, existenceOnly: true))
+            {
+                return index;
+            }
+
+            from = index + 1;
+        }
+
+        return text.Length;
     }
 
     public override void Collect(ReadOnlySpan<byte> text, bool allowNewline, bool stopAtFirst, List<ByteMatch> hits)
@@ -2673,10 +2708,11 @@ internal sealed class SequenceProgram : ByteProgram
         }
     }
 
-    private bool MatchAt(ReadOnlySpan<byte> text, int pos, out int end)
+    private bool MatchAt(ReadOnlySpan<byte> text, int pos, out int end, bool existenceOnly = false)
     {
-        var i = pos;
-        for (var a = 0; a < _atoms.Length; a++)
+        // The prefix scanner already confirmed the first atom.
+        var i = pos + _atoms[0].Literal!.Length;
+        for (var a = 1; a < _atoms.Length; a++)
         {
             var atom = _atoms[a];
             if (atom.Literal != null)
@@ -2692,7 +2728,8 @@ internal sealed class SequenceProgram : ByteProgram
             }
 
             var start = i;
-            var limit = atom.Max < 0 ? text.Length : Math.Min(text.Length, start + atom.Max);
+            var max = existenceOnly && a == _atoms.Length - 1 ? atom.Min : atom.Max;
+            var limit = max < 0 ? text.Length : start + Math.Min(text.Length - start, max);
             while (i < limit && ByteAutomaton.MaskHas(atom.M0, atom.M1, atom.M2, atom.M3, text[i]))
             {
                 i++;

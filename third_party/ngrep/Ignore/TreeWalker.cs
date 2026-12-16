@@ -268,7 +268,7 @@ internal static class TreeWalker
     public static WalkDir CreateRoot(string walkRoot, IgnorePolicy policy)
     {
         walkRoot = Path.GetFullPath(walkRoot);
-        var scopeRoot = FindGitRoot(walkRoot) ?? walkRoot;
+        var scopeRoot = policy.Vcs || policy.Custom ? FindGitRoot(walkRoot) ?? walkRoot : walkRoot;
         var scopeRelative = Relative(scopeRoot, walkRoot);
         var ignores = policy.Vcs || policy.Custom
             ? LoadAncestors(scopeRoot, walkRoot, policy)
@@ -316,7 +316,7 @@ internal static class TreeWalker
         return stack;
     }
 
-    public static void Collect(WalkDir dir, WalkOptions options, WalkStats stats, List<WalkedFile> files, List<WalkDir> children, CancellationToken cancellation = default)
+    public static void Collect(WalkDir dir, WalkOptions options, WalkStats stats, List<WalkedFile> files, List<WalkDir> children, CancellationToken cancellation = default, bool ordered = true)
     {
         cancellation.ThrowIfCancellationRequested();
         files.Clear();
@@ -344,7 +344,11 @@ internal static class TreeWalker
             return;
         }
 
-        entries.Sort(static (left, right) => string.CompareOrdinal(left.Name, right.Name));
+        if (ordered)
+        {
+            entries.Sort(static (left, right) => string.CompareOrdinal(left.Name, right.Name));
+        }
+
         var ignores = dir.Ignores;
         if (options.Policy.Vcs || options.Policy.Custom)
         {
@@ -371,7 +375,6 @@ internal static class TreeWalker
                 continue;
             }
 
-            var childWalk = JoinRelative(dir.WalkRelative, name);
             // .git and .ngrep stay skipped even when their names are links.
             if ((kind is DirentKind.Directory or DirentKind.Symlink)
                 && name is ".git" or ".ngrep")
@@ -398,7 +401,8 @@ internal static class TreeWalker
             }
 
             var isDir = kind == DirentKind.Directory;
-            var scopeRelative = JoinRelative(dir.ScopeRelative, name);
+            var childWalk = JoinRelative(dir.WalkRelative, name);
+            var scopeRelative = dir.WalkRelative == dir.ScopeRelative ? childWalk : JoinRelative(dir.ScopeRelative, name);
             if (ignores.IsIgnored(scopeRelative, isDir, checkParents: false))
             {
                 if (!isDir)

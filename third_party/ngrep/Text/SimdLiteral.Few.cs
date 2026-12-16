@@ -746,23 +746,9 @@ internal sealed partial class SimdLiteralScanner
 
     private static bool SparsePair(ReadOnlySpan<byte> data, byte x, byte y)
     {
-        var n = data.Length < 256 ? data.Length : 256;
-        var hits = 0;
-        for (var i = 0; i < n; i++)
-        {
-            var value = data[i];
-            if (value != x && value != y)
-            {
-                continue;
-            }
-
-            if (++hits > 1)
-            {
-                return false;
-            }
-        }
-
-        return true;
+        var sample = data[..Math.Min(256, data.Length)];
+        var first = sample.IndexOfAny(x, y);
+        return first < 0 || sample[(first + 1)..].IndexOfAny(x, y) < 0;
     }
 
     private static bool FingerprintFolds(byte[] left, byte[] right, int fp)

@@ -2,13 +2,18 @@ using System.Buffers;
 
 namespace Ngrep.Search;
 
+/// <summary>Synchronous callback. Both spans are valid only during the call, before the read is disposed.</summary>
+internal delegate void RawLineWriter(string path, ReadOnlySpan<byte> body, ReadOnlySpan<RawLine> rows);
+
 /// <summary>
-/// Plain text rows built straight from file bytes: one entry per printed line plus the
-/// copied row bodies. The writer prints these bytes, so no line is decoded or encoded again.
+/// CLI workers record ranges into the BOM-stripped file. Consumers that keep batches
+/// past the read get owned copies of the matched lines instead.
 /// </summary>
 internal sealed class RawSink
 {
-    public ArrayBufferWriter<byte> Buffer { get; } = new(1 << 16);
+    private bool _borrow;
+
+    public ArrayBufferWriter<byte> Buffer { get; } = new();
 
     public List<RawLine> Rows { get; } = new(8);
 
@@ -18,25 +23,15 @@ internal sealed class RawSink
     public void Clear()
     {
         Rows.Clear();
-        Buffer.Clear();
+        Buffer.ResetWrittenCount();
         Body = null;
     }
 
-    /// <summary>
-    /// One sink per worker thread. The printed body is a copy from <see cref="Complete"/>,
-    /// and <see cref="CopyRows"/> snapshots the row list, so the next file can reuse the buffer.
-    /// </summary>
-    public static RawSink Rent()
+    public static RawSink Rent(bool borrow)
     {
-        var sink = _rented;
-        if (sink == null)
-        {
-            sink = new RawSink();
-            _rented = sink;
-            return sink;
-        }
-
+        var sink = _rented ??= new RawSink();
         sink.Clear();
+        sink._borrow = borrow;
         return sink;
     }
 
@@ -50,12 +45,16 @@ internal sealed class RawSink
     [ThreadStatic]
     private static RawSink? _rented;
 
-    public void Add(ReadOnlySpan<byte> line, int lineNumber, int column)
+    public void Add(ReadOnlySpan<byte> line, int lineNumber, int column, int sourceOffset)
     {
-        var offset = Buffer.WrittenCount;
-        line.CopyTo(Buffer.GetSpan(line.Length));
-        Buffer.Advance(line.Length);
-        Rows.Add(new RawLine(lineNumber, column, offset, line.Length));
+        if (!_borrow)
+        {
+            sourceOffset = Buffer.WrittenCount;
+            line.CopyTo(Buffer.GetSpan(line.Length));
+            Buffer.Advance(line.Length);
+        }
+
+        Rows.Add(new RawLine(lineNumber, column, sourceOffset, line.Length));
     }
 
     public void Complete() => Body = Buffer.WrittenSpan.ToArray();

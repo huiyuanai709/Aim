@@ -4,9 +4,9 @@ Vendored from [huiyuanai709/ngrep](https://github.com/huiyuanai709/ngrep).
 
 | | |
 |---|---|
-| Version | 0.24.0 |
-| Commit | `ff3367511df7cb20f9f32b0eb7f943198d3fe2aa` |
-| Date | 2026-12-14 |
+| Version | 0.25.0 |
+| Commit | `67fdab1a7755c386ec6df0d39fad1e1b0cf00e81` |
+| Date | 2026-12-16 |
 | Tree | `src/Ngrep` copied to this directory |
 
 Copyright (c) huiyuanai709.
@@ -19,15 +19,18 @@ Aim does not shell out to an `ngrep` binary.
 
 `Ngrep.csproj` here is a class library, not upstream's Native AOT executable.
 
-Upstream publishes with the Satori GC SDK and, on x64, three instruction-set
-builds (`IlcInstructionSet` baseline, `x86-64-v3`, and `x86-64-v4`). Those
-builds fold `Avx2.IsSupported` and `Avx512BW.IsSupported` to constants, so a
+Upstream's executable project still imports the Satori GC SDK. As of this commit,
+Native AOT publish defaults to the stock .NET GC on every RID (`UseSatoriGC` is
+false unless `/p:UseSatoriGC=true`). On x64, release builds still publish three
+instruction-set builds (`IlcInstructionSet` baseline, `x86-64-v3`, and `x86-64-v4`).
+Those builds fold `Avx2.IsSupported` and `Avx512BW.IsSupported` to constants, so a
 higher build will not start on an older CPU.
 
 Aim keeps one binary per RID (`win-x64`, `linux-x64`, `osx-arm64`, `osx-x64`).
 The SIMD methods in this tree already branch on `Sse2.IsSupported`,
 `Avx2.IsSupported`, `Avx512BW.IsSupported`, and `Vector128.IsHardwareAccelerated`.
-Aim does not set `IlcInstructionSet`, so those checks stay runtime checks.
+Aim does not set `IlcInstructionSet` or `UseSatoriGC`. Those are executable publish
+settings, and the SIMD checks stay runtime checks.
 
 This library sets `<Features>runtime-async=on</Features>`, the same Roslyn switch as
 that upstream commit. SDK 11.0.100 passes it to `csc` as `-features:`. That does
