@@ -627,14 +627,15 @@ internal static class NgrepCli
 
         // Plain text with no color is printed straight from the file bytes: the line body is
         // already the UTF-8 the writer would encode. The plan checks whether multiple
-        // patterns can share a single, ordered literal scan.
+        // patterns can share a single, ordered literal scan. Inverted text uses that same
+        // writer for a line-local literal; anything else (context, -x, -w, color, a
+        // pattern the byte scanner cannot prove) stays on the decoded path.
         var rawTextLines = oneRowPerLine
             && !colorOn
             && !result.GetValue(lineRegexp)
             && patterns[0].Length > 0
             && beforeCount == 0
             && afterCount == 0
-            && !result.GetValue(invert)
             && !wantStats;
 
         SearchPresentation Present(bool heading) => new(

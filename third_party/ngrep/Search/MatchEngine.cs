@@ -257,9 +257,12 @@ internal sealed class MatchPlan
             Filter = PathFilter.Create(query.Globs, query.Types, query.TypeNots, query.TypeAdds),
             Literals = literalsQuery,
             LineScanner = lineScanner,
-            ExistenceOnly = query.Events?.Batch != null && !query.InvertMatch && !query.Stats
+            // -v -l / -v -q can stop at the first line the literal misses. Without a
+            // line scanner the decoded matcher still has to see every line.
+            ExistenceOnly = query.Events?.Batch != null && !query.Stats
                 && !query.NeedLineText && !query.NeedMatchText
-                && query.Report is ReportMode.Quiet or ReportMode.FilesWithMatches or ReportMode.FilesWithoutMatch,
+                && query.Report is ReportMode.Quiet or ReportMode.FilesWithMatches or ReportMode.FilesWithoutMatch
+                && (!query.InvertMatch || lineScanner != null),
             Ignore = (query.NoIgnore
                 ? IgnorePolicy.None
                 : query.NoIgnoreVcs ? IgnorePolicy.CustomOnly : IgnorePolicy.All).WithExtra(query.IgnoreFiles),

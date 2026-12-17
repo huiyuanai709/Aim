@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using Ngrep.Search;
+using Ngrep.Text;
 
 namespace Ngrep.Output;
 
@@ -538,10 +539,13 @@ internal static partial class MachineOutput
                 return;
             }
 
-            // Large files can otherwise leave a full output copy on every pool
-            // thread. Stream them through the shared block under the file lock.
+            // Format off the lock, then publish the finished file in one write so
+            // lines from two files cannot mix. Inverted dumps are almost every line
+            // of the file; holding the lock while formatting those rows serialized
+            // the workers. A pathological file (more than a million rows) still
+            // streams under the lock so one thread cannot keep a giant private copy.
             if (Volatile.Read(ref _concurrent) != 0 && !_holdAutoHeading && !_useHeading && !_flushEachLine
-                && rows.Length <= 4096 && body.Length <= 2 * 1024 * 1024)
+                && rows.Length <= 1_048_576 && body.Length <= TextFiles.MaxFileBytes)
             {
                 var local = RentRaw();
                 local.ResetWrittenCount();

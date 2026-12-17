@@ -176,7 +176,10 @@ internal static class ByteConfirm
             return false;
         }
 
-        if (_state is { Active: true, NonAscii: false } state)
+        // A positive early stop already knows whether the needle occurs. Invert is
+        // not armed that way: a miss means every line is a hit, so the scan below
+        // has to see the lines.
+        if (!plan.Invert && _state is { Active: true, NonAscii: false } state)
         {
             matched = state.Hit >= 0;
             return true;
@@ -186,6 +189,19 @@ internal static class ByteConfirm
         if (plan.IgnoreCase && !Ascii.IsValid(text))
         {
             return false;
+        }
+
+        if (plan.Invert)
+        {
+            // An ASCII needle cannot be invented by a bad UTF-8 sequence. A
+            // multibyte needle can, so that file stays on the decoder.
+            if (!scanner.IsLineLocal || (!scanner.IsAscii && !System.Text.Unicode.Utf8.IsValid(text)))
+            {
+                return false;
+            }
+
+            matched = HasNonMatchingLine(scanner, text);
+            return true;
         }
 
         matched = scanner.ContainsAny(text);
@@ -218,8 +234,22 @@ internal static class ByteConfirm
             return false;
         }
 
-        if (_state is { Active: true, NonAscii: false, Hit: < 0 })
+        // A recorded miss means the needle is absent. For a positive search that
+        // is an empty report. For -v it is every line, so the scan still runs.
+        if (!plan.Invert && _state is { Active: true, NonAscii: false, Hit: < 0 })
         {
+            return true;
+        }
+
+        if (plan.Invert)
+        {
+            // -w and a needle that can cross a line are not this complement.
+            if (plan.Word || !scanner.IsLineLocal || !CollectRawInverted(text, plan, scanner, raw))
+            {
+                return false;
+            }
+
+            matched = raw.Rows.Count > 0;
             return true;
         }
 
@@ -366,6 +396,97 @@ internal static class ByteConfirm
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// True when some line does not contain <paramref name="scanner"/>. Empty input has
+    /// no lines. Only the current line is searched, so a miss on the first line does
+    /// not read the rest of the needle scan.
+    /// </summary>
+    private static bool HasNonMatchingLine(SimdLiteralScanner scanner, ReadOnlySpan<byte> span)
+    {
+        var index = 0;
+        while (index < span.Length)
+        {
+            var newline = span[index..].IndexOf((byte)'\n');
+            var lineEnd = newline < 0 ? span.Length : index + newline;
+            if (scanner.IndexOfAny(span[index..lineEnd]) < 0)
+            {
+                return true;
+            }
+
+            if (newline < 0)
+            {
+                return false;
+            }
+
+            index = lineEnd + 1;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// One row per line that does not contain the needle. Column is 1. A trailing CR
+    /// is not part of the line. False when a printed line would not round-trip through
+    /// the UTF-8 decoder, so the string path can emit U+FFFD instead.
+    /// </summary>
+    private static bool CollectRawInverted(
+        ReadOnlySpan<byte> span,
+        MatchPlan plan,
+        SimdLiteralScanner scanner,
+        RawSink raw)
+    {
+        if (!Ascii.IsValid(span) && !System.Text.Unicode.Utf8.IsValid(span))
+        {
+            return false;
+        }
+
+        var limit = plan.MaxCount ?? int.MaxValue;
+        var line = 1;
+        var index = 0;
+        var nextHit = NextHit(scanner, span, 0);
+        while (index < span.Length && raw.Rows.Count < limit)
+        {
+            var newline = span[index..].IndexOf((byte)'\n');
+            var lineEnd = newline < 0 ? span.Length : index + newline;
+            if (nextHit >= 0 && nextHit < index)
+            {
+                nextHit = NextHit(scanner, span, index);
+            }
+
+            var matches = nextHit >= index && nextHit < lineEnd;
+            if (!matches)
+            {
+                var contentEnd = lineEnd;
+                if (contentEnd > index && span[contentEnd - 1] == (byte)'\r')
+                {
+                    contentEnd--;
+                }
+
+                raw.Add(span[index..contentEnd], line, 1, index);
+            }
+            else
+            {
+                nextHit = NextHit(scanner, span, newline < 0 ? span.Length : lineEnd + 1);
+            }
+
+            line++;
+            index = newline < 0 ? span.Length : lineEnd + 1;
+        }
+
+        return true;
+    }
+
+    private static int NextHit(SimdLiteralScanner scanner, ReadOnlySpan<byte> span, int from)
+    {
+        if ((uint)from >= (uint)span.Length)
+        {
+            return -1;
+        }
+
+        var relative = scanner.IndexOfAny(span[from..]);
+        return relative < 0 ? -1 : from + relative;
     }
 
     /// <summary>

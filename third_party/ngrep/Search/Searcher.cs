@@ -555,6 +555,9 @@ internal static class Searcher
         body = null;
         rows = null;
         matched = false;
+        // Inverted rows are collected from the file bytes before this decode. This
+        // collector only prints positive matches, so an invert the byte path could
+        // not prove falls through to the decoded matcher.
         if (!plan.RawTextLines || plan.Invert || plan.WantsContext || plan.CollectAll)
         {
             return false;
