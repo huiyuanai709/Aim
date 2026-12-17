@@ -168,6 +168,9 @@ internal sealed class SearchEvents
 {
     public Action<SearchBatch>? Batch { get; init; }
 
+    /// <summary>Opt into synchronous UTF-8 rows on the scanning worker. Batch still receives counts.</summary>
+    public RawLineWriter? WriteRaw { get; init; }
+
     /// <summary>
     /// When true, the parallel scheduler holds one lock for the whole batch callback.
     /// Quiet and match streaming set this false. Quiet then takes no lock: the counters
@@ -486,17 +489,28 @@ internal static class Searcher
         {
             using var read = TextFiles.Read(file.FullPath, stop, plan.SearchBinary, cancellation);
             ByteConfirm.Adopt(stop);
-            var raw = plan.RawTextLines ? RawSink.Rent() : null;
+            var raw = plan.RawTextLines ? RawSink.Rent(plan.WriteRaw != null) : null;
             if (MatchLoaded(read, file, plan, matches, stats, filesWithoutMatch, tally, errorIfUnreadable, raw, out var text, out var examined, out var matched, out var countedLines))
             {
                 var done = Done(plan, matches, examined, matched);
                 if (raw?.Rows is { Count: > 0 })
                 {
-                    raw.Complete();
-                    var body = raw.Body;
-                    var rows = raw.CopyRows();
+                    if (plan.WriteRaw is { } write)
+                    {
+                        // Keep the map or pooled buffer alive until formatting finishes.
+                        // No rows are published before the whole file has been validated.
+                        var bytes = read.Span;
+                        var rows = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(raw.Rows);
+                        write(file.RelativePath, bytes[TextFiles.Utf8BomLength(bytes)..], rows);
+                        done = done with { Lines = rows.Length };
+                    }
+                    else
+                    {
+                        raw.Complete();
+                        done = done with { RawBody = raw.Body, RawRows = raw.CopyRows(), Lines = raw.Rows.Count };
+                    }
+
                     raw.Clear();
-                    done = done with { RawBody = body, RawRows = rows, Lines = rows.Count };
                 }
                 else if (countedLines >= 0)
                 {
@@ -541,6 +555,9 @@ internal static class Searcher
         body = null;
         rows = null;
         matched = false;
+        // Inverted rows are collected from the file bytes before this decode. This
+        // collector only prints positive matches, so an invert the byte path could
+        // not prove falls through to the decoded matcher.
         if (!plan.RawTextLines || plan.Invert || plan.WantsContext || plan.CollectAll)
         {
             return false;
@@ -638,6 +655,15 @@ internal static class Searcher
         }
 
         raw?.Clear();
+
+        if (plan.ExistenceOnly && ByteConfirm.TryExists(read.Span, plan, out var exists))
+        {
+            tally.File(exists);
+            examined = true;
+            matched = exists;
+            countedLines = exists ? 1 : 0;
+            return true;
+        }
 
         if (plan.CountLinesOnly && ByteConfirm.TryCountLines(read.Span, plan, out var literalLines))
         {

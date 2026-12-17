@@ -142,6 +142,19 @@ internal sealed partial class SimdLiteralScanner
             }
         }
 
+        if (_one != null)
+        {
+            // The single-pattern paths never consult the multi-pattern tables.
+            _dense = Rank(_filter) >= 12;
+            _offs = [];
+            _ids = [];
+            _probes = [];
+            _k128 = [];
+            _k256 = [];
+            _k512 = [];
+            return;
+        }
+
         var lists = new List<int>[256];
         for (var n = 0; n < needles.Length; n++)
         {
@@ -177,17 +190,6 @@ internal sealed partial class SimdLiteralScanner
         if (!_two && needles.Length >= 2 && _minLength >= 2)
         {
             _teddy = TeddyTables.Build(needles, ignoreCase);
-        }
-
-        if (_one != null)
-        {
-            // Rank 12 and up is a common source byte (letters, digits, punctuation).
-            // Below that the single rarest byte already rejects the block.
-            _dense = Rank(_filter) >= 12;
-            _k128 = [];
-            _k256 = [];
-            _k512 = [];
-            return;
         }
 
         _dense = false;
@@ -230,7 +232,24 @@ internal sealed partial class SimdLiteralScanner
         return new SimdLiteralScanner(copy, ignoreCase);
     }
 
-    public int IndexOfAny(ReadOnlySpan<byte> haystack) => IndexOfAny(haystack, Active);
+    // Only exact, non-empty, line-local needles may skip the rest of a matching line.
+    public bool IsAscii => Array.TrueForAll(_needles, static needle => System.Text.Ascii.IsValid(needle));
+
+    public bool IsLineLocal => !_empty && _needles.Length != 0
+        && Array.TrueForAll(_needles, static needle => needle.AsSpan().IndexOfAny((byte)'\n', (byte)'\r') < 0);
+
+    public int IndexOfAny(ReadOnlySpan<byte> haystack)
+    {
+        // Span.IndexOf specializes the common single, case-sensitive needle, including
+        // the single-byte case. Keep the explicit ISA overload for dispatch tests.
+        if (!_ignoreCase && _needles.Length == 1)
+        {
+            var needle = _needles[0];
+            return needle.Length == 1 ? haystack.IndexOf(needle[0]) : haystack.IndexOf(needle);
+        }
+
+        return IndexOfAny(haystack, Active);
+    }
 
     public int IndexOfAny(ReadOnlySpan<byte> haystack, SimdIsa isa)
     {

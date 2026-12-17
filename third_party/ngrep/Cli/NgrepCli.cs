@@ -626,15 +626,16 @@ internal static class NgrepCli
             && replacer == null;
 
         // Plain text with no color is printed straight from the file bytes: the line body is
-        // already the UTF-8 the writer would encode. One pattern keeps the row order simple.
+        // already the UTF-8 the writer would encode. The plan checks whether multiple
+        // patterns can share a single, ordered literal scan. Inverted text uses that same
+        // writer for a line-local literal; anything else (context, -x, -w, color, a
+        // pattern the byte scanner cannot prove) stays on the decoded path.
         var rawTextLines = oneRowPerLine
             && !colorOn
             && !result.GetValue(lineRegexp)
-            && patterns.Count == 1
             && patterns[0].Length > 0
             && beforeCount == 0
             && afterCount == 0
-            && !result.GetValue(invert)
             && !wantStats;
 
         SearchPresentation Present(bool heading) => new(
@@ -670,6 +671,7 @@ internal static class NgrepCli
             events = new SearchEvents
             {
                 Batch = stream.File,
+                WriteRaw = rawTextLines && !autoHeading ? stream.WriteRawFile : null,
                 SerializeBatch = false,
                 BeginConcurrent = stream.EnableConcurrentEmit,
             };
@@ -744,7 +746,7 @@ internal static class NgrepCli
                     NeedLineText = needLineText,
                     NeedMatchText = needMatchText,
                     OneRowPerLine = oneRowPerLine,
-                    RawTextLines = rawTextLines,
+                    RawTextLines = rawTextLines && !autoHeading,
                     // A miss has nothing to print except when auto-heading counts examined
                     // files, or the report is the list of files that did not match.
                     EmitEmptyFiles = autoHeading || report == ReportMode.FilesWithoutMatch,

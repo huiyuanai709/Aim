@@ -56,6 +56,11 @@ internal sealed class MatchPlan
 
     public LiteralQuery? Literals { get; init; }
 
+    /// <summary>Exact matches sufficient for a line report. A required substring alone cannot prove a match.</summary>
+    public SimdLiteralScanner? LineScanner { get; init; }
+
+    public bool ExistenceOnly { get; init; }
+
     public IgnorePolicy Ignore { get; init; } = IgnorePolicy.All;
 
     public bool WantsContext => Before > 0 || After > 0;
@@ -70,6 +75,8 @@ internal sealed class MatchPlan
 
     /// <summary>The writer takes line byte ranges instead of decoded line strings.</summary>
     public bool RawTextLines { get; init; }
+
+    public RawLineWriter? WriteRaw { get; init; }
 
     /// <summary>
     /// A text <c>-c</c> report needs the number of matching lines, not the matches. The scan
@@ -214,6 +221,11 @@ internal sealed class MatchPlan
         }
 
         var literalsQuery = LiteralQuery.FromPatterns(patterns, regex);
+        var needLineScan = query.RawTextLines || (!query.NeedLineText && !query.NeedMatchText);
+        var lineScanner = needLineScan && !mixed && !query.WordRegexp && !query.LineRegexp && !query.Stats
+            && query.BeforeContext == 0 && query.AfterContext == 0
+            ? ExactLines(patterns, regex, anyFold, literalsQuery, bytePrograms)
+            : null;
 
         if (query.BeforeContext < 0 || query.AfterContext < 0)
         {
@@ -244,6 +256,13 @@ internal sealed class MatchPlan
             MaxCount = query.MaxCount,
             Filter = PathFilter.Create(query.Globs, query.Types, query.TypeNots, query.TypeAdds),
             Literals = literalsQuery,
+            LineScanner = lineScanner,
+            // -v -l / -v -q can stop at the first line the literal misses. Without a
+            // line scanner the decoded matcher still has to see every line.
+            ExistenceOnly = query.Events?.Batch != null && !query.Stats
+                && !query.NeedLineText && !query.NeedMatchText
+                && query.Report is ReportMode.Quiet or ReportMode.FilesWithMatches or ReportMode.FilesWithoutMatch
+                && (!query.InvertMatch || lineScanner != null),
             Ignore = (query.NoIgnore
                 ? IgnorePolicy.None
                 : query.NoIgnoreVcs ? IgnorePolicy.CustomOnly : IgnorePolicy.All).WithExtra(query.IgnoreFiles),
@@ -254,10 +273,12 @@ internal sealed class MatchPlan
             SearchBinary = query.SearchBinary || query.SearchText,
             CollectAll = query.Stats,
             OneRowPerLine = query.OneRowPerLine && !query.Stats,
-            RawTextLines = query.RawTextLines && patterns.Length == 1 && patterns[0].Length > 0 && !query.LineRegexp,
+            WriteRaw = query.Events?.WriteRaw,
+            RawTextLines = query.RawTextLines && !query.LineRegexp
+                && (lineScanner != null || (patterns.Length == 1 && patterns[0].Length > 0)),
             CountLinesOnly = query.Report == ReportMode.Count
                 && !query.Stats
-                && !query.InvertMatch
+                && (!query.InvertMatch || lineScanner != null)
                 && !query.NeedLineText
                 && !query.NeedMatchText,
             LineRegexp = query.LineRegexp,
@@ -270,6 +291,56 @@ internal sealed class MatchPlan
             BytePrefilterFirst = bytePrefilterFirst,
             UseLinePrefilter = useLinePrefilter,
         };
+    }
+
+    private static SimdLiteralScanner? ExactLines(
+        string[] patterns, bool regex, bool fold, LiteralQuery? literals, ByteProgram[]? programs)
+    {
+        SimdLiteralScanner? scanner;
+        if (regex && fold && VerbatimPattern.TryAll(patterns, out var plain)
+            && plain.All(static p => p.Length > 0 && Ascii.IsValid(p)))
+        {
+            // The regex compiler expands -i letters to character classes. A simple
+            // literal can use the ASCII fold scanner on ASCII input only.
+            scanner = SimdLiteralScanner.Create(Array.ConvertAll(plain, static p => Encoding.ASCII.GetBytes(p)), true);
+        }
+        else if (regex)
+        {
+            // Only these compiled programs prove the regex is exactly an OR of literals.
+            scanner = programs switch
+            {
+                [LiteralProgram literal] => literal.Scanner,
+                [LiteralAltProgram alt] => alt.Scanner,
+                _ => null,
+            };
+            if (scanner != null && !scanner.IsAscii)
+            {
+                return null;
+            }
+        }
+        else if (literals != null && literals.TryAsciiOr(fold, out var ascii, out _, out _))
+        {
+            scanner = ascii;
+        }
+        else
+        {
+            if (fold || patterns.Any(static p => p.Length == 0))
+            {
+                return null;
+            }
+
+            // UTF-8 is self-synchronizing. Malformed input can produce U+FFFD during
+            // decode, so leave that needle (and unpaired surrogates) to the text engine.
+            var needles = Array.ConvertAll(patterns, static p => Encoding.UTF8.GetBytes(p));
+            if (needles.Any(static n => n.AsSpan().IndexOf("\uFFFD"u8) >= 0))
+            {
+                return null;
+            }
+
+            scanner = SimdLiteralScanner.Create(needles, ignoreCase: false);
+        }
+
+        return scanner is { IsLineLocal: true } ? scanner : null;
     }
 
     /// <summary>
@@ -579,7 +650,7 @@ internal sealed class MatchPlan
                 textEnd--;
             }
 
-            raw.Add(bytes[lineStart..textEnd], line, hit.Index - lineStart + 1);
+            raw.Add(bytes[lineStart..textEnd], line, hit.Index - lineStart + 1, lineStart);
             if (rel < 0)
             {
                 return;
@@ -997,7 +1068,7 @@ internal sealed class MatchPlan
                     }
                 }
 
-                raw.Add(bytes[lineStart..textEnd], lineNo, first.Index + 1);
+                raw.Add(bytes[lineStart..textEnd], lineNo, first.Index + 1, lineStart);
             }
             else
             {
@@ -1193,7 +1264,7 @@ internal sealed class MatchPlan
                     }
                 }
 
-                raw.Add(bytes[lineStart..textEnd], lineNo, first.Index + 1);
+                raw.Add(bytes[lineStart..textEnd], lineNo, first.Index + 1, lineStart);
             }
             else
             {
@@ -1308,7 +1379,7 @@ internal sealed class MatchPlan
                 sharedStart = lineStart;
                 if (raw != null)
                 {
-                    raw.Add(lineSpan, lineNo, lineAscii ? hit.Index - lineStart + 1 : TextFiles.Column(bytes, lineStart, hit.Index));
+                    raw.Add(lineSpan, lineNo, lineAscii ? hit.Index - lineStart + 1 : TextFiles.Column(bytes, lineStart, hit.Index), lineStart);
                 }
                 else
                 {

@@ -286,7 +286,10 @@ internal static class TextFiles
         {
             // No FileOptions.Asynchronous: the dispose race that DisposeReadHandle guards
             // against only applies to an IOCP-bound handle.
-            handle = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.Read, FileOptions.SequentialScan);
+            // Linux already detects sequential access. Avoid a separate fadvise
+            // call for every small file that finishes in one read.
+            var options = OperatingSystem.IsLinux() ? FileOptions.None : FileOptions.SequentialScan;
+            handle = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.Read, options);
             return ReadFrom(handle, path, stop, searchBinary, cancellation, initialBuffer);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)

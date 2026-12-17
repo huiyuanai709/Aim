@@ -16,15 +16,31 @@ internal sealed class MetaRegex
     private readonly LiteralQuery? _literals;
     private readonly bool _ignoreCase;
     private readonly bool _lineWindow;
+    private readonly bool _atLineStart;
+    private readonly Func<ReadOnlySpan<byte>, int, int>? _findLineHit;
 
     private MetaRegex(ByteProgram? fast, LazyDfa? dfa, PikeProgram? pike, LiteralQuery? literals, bool ignoreCase, bool lineWindow)
     {
         _fast = fast;
+        _findLineHit = fast switch
+        {
+            ClassRunProgram { SingleByteSuffices: true } run => run.NextMember,
+            SequenceProgram { IsLineLocal: true } sequence => sequence.NextMatch,
+            _ => null,
+        };
         _dfa = dfa;
         _pike = pike;
         _literals = literals;
         _ignoreCase = ignoreCase;
         _lineWindow = lineWindow;
+        // The first instruction after Save must be ^ on every branch. Checking
+        // the parsed program also rules out escaped carets and ^foo|bar.
+        if (!lineWindow && dfa != null && pike != null)
+        {
+            var insts = pike.Instructions;
+            var first = insts[pike.AnchoredStart].X;
+            _atLineStart = insts[first].Op == PikeProgram.Op.Bol && !CanCrossLine(pike);
+        }
     }
 
     public static MetaRegex Wrap(ByteProgram program, string pattern, bool ignoreCase)
@@ -77,6 +93,18 @@ internal sealed class MetaRegex
 
     public bool TryCountLines(ReadOnlySpan<byte> text, bool allowNewline, int limit, out int lines)
     {
+        if (_findLineHit != null)
+        {
+            lines = ScanMatches(text, limit, null);
+            return true;
+        }
+
+        if (_atLineStart)
+        {
+            lines = ScanLineStarts(text, limit, null, null);
+            return true;
+        }
+
         if (_fast is ClassBoundaryProgram boundary)
         {
             lines = boundary.CountLines(text, allowNewline, limit);
@@ -101,6 +129,18 @@ internal sealed class MetaRegex
 
     public bool TryWriteRaw(ReadOnlySpan<byte> text, bool allowNewline, RawSink raw, int limit)
     {
+        if (_findLineHit != null)
+        {
+            ScanMatches(text, limit, raw);
+            return true;
+        }
+
+        if (_atLineStart)
+        {
+            ScanLineStarts(text, limit, null, raw);
+            return true;
+        }
+
         if (_fast is ClassBoundaryProgram boundary)
         {
             return boundary.TryWriteRaw(text, allowNewline, raw, limit);
@@ -133,6 +173,12 @@ internal sealed class MetaRegex
             return;
         }
 
+        if (_atLineStart)
+        {
+            ScanLineStarts(text, stopAtFirst ? 1 : int.MaxValue, hits, null);
+            return;
+        }
+
         if (_lineWindow)
         {
             if (!CollectFromSuffix(text, allowNewline, stopAtFirst, hits))
@@ -149,6 +195,83 @@ internal sealed class MetaRegex
         }
 
         _dfa.Collect(text, allowNewline, stopAtFirst, hits);
+    }
+
+    // For line-local classes and sequences, a count or plain row only needs the
+    // first hit. A dense line can contain millions of later matches.
+    private int ScanMatches(ReadOnlySpan<byte> text, int limit, RawSink? raw)
+    {
+        var from = 0;
+        var line = 1;
+        var count = 0;
+        while (count < limit && from < text.Length)
+        {
+            var at = _findLineHit!(text, from);
+            if (at == text.Length)
+            {
+                break;
+            }
+
+            count++;
+            var lf = text[at..].IndexOf((byte)'\n');
+            var end = lf < 0 ? text.Length : at + lf;
+            if (raw != null)
+            {
+                var skipped = text[from..at];
+                var start = from + skipped.LastIndexOf((byte)'\n') + 1;
+                line += skipped[..(start - from)].Count((byte)'\n');
+                var stop = end > start && text[end - 1] == (byte)'\r' ? end - 1 : end;
+                raw.Add(text[start..stop], line, at - start + 1, start);
+                line++;
+            }
+
+            from = end + 1;
+        }
+
+        return count;
+    }
+
+    // Only a line start can match, and a successful match cannot consume LF.
+    // Keep the full input for anchors such as \z. A failed prefix can skip to
+    // the next LF with IndexOf instead of running the DFA over every byte.
+    private int ScanLineStarts(ReadOnlySpan<byte> text, int limit, List<ByteMatch>? hits, RawSink? raw)
+    {
+        var count = 0;
+        var start = 0;
+        for (var line = 1; count < limit; line++)
+        {
+            var matched = _dfa!.TryAnchored(text, start, text.Length, out var end);
+            if (matched)
+            {
+                count++;
+                hits?.Add(new ByteMatch(start, end - start));
+                if (raw == null && count == limit)
+                {
+                    break;
+                }
+            }
+
+            var lf = text[start..].IndexOf((byte)'\n');
+            if (matched && raw != null)
+            {
+                var stop = lf < 0 ? text.Length : start + lf;
+                if (stop > start && text[stop - 1] == (byte)'\r')
+                {
+                    stop--;
+                }
+
+                raw.Add(text[start..stop], line, 1, start);
+            }
+
+            if (lf < 0)
+            {
+                break;
+            }
+
+            start += lf + 1;
+        }
+
+        return count;
     }
 
     /// <summary>

@@ -171,125 +171,48 @@ internal static class TextLayout
     /// bytes are the same as the string path would produce.
     /// </summary>
     public static void WriteRawRecord(
-        System.Buffers.IBufferWriter<byte> sink,
+        System.Buffers.ArrayBufferWriter<byte> sink,
         ReadOnlySpan<byte> body,
-        string? path,
+        byte[]? path,
         int? line,
         int? column,
-        bool nullPath,
-        ReadOnlySpan<byte> pathBytes = default)
+        bool nullPath)
     {
-        // One span for the whole record. A search prints tens of thousands of rows, and a
-        // GetSpan per field was most of the time after the bytes were already in hand.
+        // Reserve the maximum decimal field widths, then format directly into
+        // the destination. The UTF-8 path is encoded once per file by the caller.
         var newline = Environment.NewLine;
-        Span<byte> lineDigits = stackalloc byte[11];
-        Span<byte> columnDigits = stackalloc byte[11];
-        var lineLen = line is int lineValue ? FormatDigits(lineDigits, lineValue) : 0;
-        var columnLen = column is int columnValue ? FormatDigits(columnDigits, columnValue) : 0;
-        var pathLen = path == null ? 0 : pathBytes.Length == path.Length ? pathBytes.Length : path.Length;
-        var size = body.Length + newline.Length + pathLen + lineLen + columnLen + 3;
-        var span = sink.GetSpan(size);
+        var span = sink.GetSpan(body.Length + (path?.Length ?? 0) + 1 + 2 * 12 + newline.Length);
         var n = 0;
-        var pending = false;
-        var afterPath = false;
         if (path != null)
         {
-            if (pathBytes.Length == path.Length)
-            {
-                pathBytes.CopyTo(span[n..]);
-                n += pathBytes.Length;
-            }
-            else
-            {
-                for (var i = 0; i < path.Length; i++)
-                {
-                    span[n++] = (byte)path[i];
-                }
-            }
-
-            pending = true;
-            afterPath = true;
+            path.CopyTo(span);
+            n += path.Length;
+            span[n++] = nullPath ? (byte)0 : (byte)':';
         }
 
-        if (line != null)
+        if (line is int lineValue)
         {
-            if (pending)
-            {
-                span[n++] = (byte)(afterPath && nullPath ? '\0' : ':');
-                pending = false;
-                afterPath = false;
-            }
-
-            lineDigits[..lineLen].CopyTo(span[n..]);
-            n += lineLen;
-            pending = true;
+            lineValue.TryFormat(span[n..], out var written, provider: CultureInfo.InvariantCulture);
+            n += written;
+            span[n++] = (byte)':';
         }
 
-        if (column != null)
+        if (column is int columnValue)
         {
-            if (pending)
-            {
-                span[n++] = (byte)(afterPath && nullPath ? '\0' : ':');
-                pending = false;
-                afterPath = false;
-            }
-
-            columnDigits[..columnLen].CopyTo(span[n..]);
-            n += columnLen;
-            pending = true;
-        }
-
-        if (pending)
-        {
-            span[n++] = (byte)(afterPath && nullPath ? '\0' : ':');
+            columnValue.TryFormat(span[n..], out var written, provider: CultureInfo.InvariantCulture);
+            n += written;
+            span[n++] = (byte)':';
         }
 
         body.CopyTo(span[n..]);
         n += body.Length;
-        for (var i = 0; i < newline.Length; i++)
+        if (newline.Length == 2)
         {
-            span[n++] = (byte)newline[i];
+            span[n++] = (byte)'\r';
         }
 
+        span[n++] = (byte)'\n';
         sink.Advance(n);
-    }
-
-    private static int FormatDigits(Span<byte> digits, int value)
-    {
-        var count = 0;
-        var remaining = value;
-        if (remaining < 0)
-        {
-            digits[count++] = (byte)'-';
-            remaining = -remaining;
-        }
-
-        Span<byte> reversed = stackalloc byte[10];
-        var width = 0;
-        do
-        {
-            reversed[width++] = (byte)('0' + (remaining % 10));
-            remaining /= 10;
-        }
-        while (remaining > 0);
-
-        for (var i = width - 1; i >= 0; i--)
-        {
-            digits[count++] = reversed[i];
-        }
-
-        return count;
-    }
-
-    private static void Append(System.Buffers.IBufferWriter<byte> sink, string text)
-    {
-        var span = sink.GetSpan(text.Length);
-        for (var i = 0; i < text.Length; i++)
-        {
-            span[i] = (byte)text[i];
-        }
-
-        sink.Advance(text.Length);
     }
 
     private static void WritePaint(string text, string? color)

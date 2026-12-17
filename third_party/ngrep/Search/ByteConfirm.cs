@@ -31,7 +31,8 @@ internal static class ByteConfirm
     /// </summary>
     public static ReadStop? ArmFresh(MatchPlan plan)
     {
-        if (plan.Word || !CanHandle(plan) || PatternHasNewline(plan))
+        if ((plan.MaxCount == null && !plan.StopAtFirst && !plan.ExistenceOnly)
+            || plan.Word || !CanHandle(plan) || PatternHasNewline(plan))
         {
             return null;
         }
@@ -44,7 +45,7 @@ internal static class ByteConfirm
             after = plan.After;
         }
 
-        if (plan.StopAtFirst)
+        if (plan.StopAtFirst || plan.ExistenceOnly)
         {
             if (lines is int capped)
             {
@@ -81,7 +82,7 @@ internal static class ByteConfirm
         }
 
         var state = new StopState();
-        state.Arm(any, max, limit, after);
+        state.Arm(any, max, limit, after, plan.ExistenceOnly && !plan.IgnoreCase && !plan.WantsContext);
         return state.Stop;
     }
 
@@ -137,6 +138,13 @@ internal static class ByteConfirm
             return false;
         }
 
+        if (plan.Word && !Ascii.IsValid(span[TextFiles.Utf8BomLength(span)..]))
+        {
+            // A UTF-8 continuation byte is not a word boundary. Let the decoded
+            // matcher see the neighboring character, including on the first hit.
+            return false;
+        }
+
         // A byte miss is final for an ASCII needle, including inside a non-ASCII file.
         if (knownMiss)
         {
@@ -146,17 +154,6 @@ internal static class ByteConfirm
         if (plan.Report == ReportMode.FilesWithoutMatch && !plan.CollectAll)
         {
             matched = HasHit(span, plan);
-            if (!matched)
-            {
-                return true;
-            }
-
-            // -w next to a non-ASCII letter is not an ASCII boundary.
-            if (plan.Word && !Ascii.IsValid(span))
-            {
-                return false;
-            }
-
             return true;
         }
 
@@ -170,11 +167,48 @@ internal static class ByteConfirm
         return true;
     }
 
-    /// <summary>
-    /// Builds plain text output rows straight from ASCII bytes for a literal plan: one row
-    /// per matching line, copied unchanged, so no line string is decoded or encoded back.
-    /// False when the decoded path must confirm instead.
-    /// </summary>
+    /// <summary>Path-only and quiet CLI reports have no need for a line, column or match object.</summary>
+    public static bool TryExists(ReadOnlySpan<byte> bytes, MatchPlan plan, out bool matched)
+    {
+        matched = false;
+        if (plan.LineScanner is not { } scanner)
+        {
+            return false;
+        }
+
+        // A positive early stop already knows whether the needle occurs. Invert is
+        // not armed that way: a miss means every line is a hit, so the scan below
+        // has to see the lines.
+        if (!plan.Invert && _state is { Active: true, NonAscii: false } state)
+        {
+            matched = state.Hit >= 0;
+            return true;
+        }
+
+        var text = bytes[TextFiles.Utf8BomLength(bytes)..];
+        if (plan.IgnoreCase && !Ascii.IsValid(text))
+        {
+            return false;
+        }
+
+        if (plan.Invert)
+        {
+            // An ASCII needle cannot be invented by a bad UTF-8 sequence. A
+            // multibyte needle can, so that file stays on the decoder.
+            if (!scanner.IsLineLocal || (!scanner.IsAscii && !System.Text.Unicode.Utf8.IsValid(text)))
+            {
+                return false;
+            }
+
+            matched = HasNonMatchingLine(scanner, text);
+            return true;
+        }
+
+        matched = scanner.ContainsAny(text);
+        return true;
+    }
+
+    /// <summary>One row per matching line. A byte OR returns the first column across all alternatives.</summary>
     public static bool TryHandleRaw(
         ReadOnlySpan<byte> span,
         MatchPlan plan,
@@ -182,39 +216,44 @@ internal static class ByteConfirm
         out bool matched)
     {
         matched = false;
-        if (!CanHandle(plan))
+        var text = span[TextFiles.Utf8BomLength(span)..];
+        var scanner = plan.LineScanner;
+        var length = 1; // A lower bound is sufficient unless checking a word boundary.
+        if (scanner == null)
         {
-            return false;
-        }
-
-        // RawTextLines allows one pattern, so a literal plan has one needle. Leave a
-        // multi-needle plan to the decoded path rather than report a false miss.
-        plan.Literals!.TryAsciiOr(plan.IgnoreCase, out var any, out var each, out var lengths);
-        if (lengths.Length != 1)
-        {
-            return false;
-        }
-
-        var state = _state;
-        if (state is { Active: true })
-        {
-            state.Active = false;
-            if (state.NonAscii)
+            if (!CanHandle(plan) || !plan.Literals!.TryAsciiOr(plan.IgnoreCase, out scanner, out _, out var lengths)
+                || lengths.Length != 1 || (plan.Word && !Ascii.IsValid(text)))
             {
                 return false;
             }
 
-            if (state.Hit < 0)
-            {
-                return true;
-            }
+            length = lengths[0];
+        }
+        else if (plan.IgnoreCase && !Ascii.IsValid(text))
+        {
+            return false;
         }
 
-        // A byte column is a character column on an ASCII line; a UTF-8 line
-        // starts the row at its byte offset and counts the chars before the hit.
-        // An invalid line falls back to the decoded path, which replaces the bytes.
-        var text = span[TextFiles.Utf8BomLength(span)..];
-        if (!CollectRaw(text, plan, each == null ? any : each[0], lengths[0], raw))
+        // A recorded miss means the needle is absent. For a positive search that
+        // is an empty report. For -v it is every line, so the scan still runs.
+        if (!plan.Invert && _state is { Active: true, NonAscii: false, Hit: < 0 })
+        {
+            return true;
+        }
+
+        if (plan.Invert)
+        {
+            // -w and a needle that can cross a line are not this complement.
+            if (plan.Word || !scanner.IsLineLocal || !CollectRawInverted(text, plan, scanner, raw))
+            {
+                return false;
+            }
+
+            matched = raw.Rows.Count > 0;
+            return true;
+        }
+
+        if (!CollectRaw(text, plan, scanner, length, raw))
         {
             return false;
         }
@@ -224,44 +263,52 @@ internal static class ByteConfirm
     }
 
     /// <summary>
-    /// Counts distinct matching lines for a literal <c>-c</c> without building a row per line.
-    /// False when the plan is not a literal, or a word boundary beside non-ASCII text needs
-    /// the string engine.
+    /// ASCII or UTF-8 substring counts need neither line strings nor whole-file UTF-8
+    /// validation. LF cannot occur within a multibyte character. Only word boundaries
+    /// and case folding need to inspect the surrounding character set.
     /// </summary>
     public static bool TryCountLines(ReadOnlySpan<byte> span, MatchPlan plan, out int lines)
     {
         lines = 0;
-        if (!plan.CountLinesOnly || !CanHandle(plan) || plan.WantsContext)
-        {
-            return false;
-        }
-
-        span = span[TextFiles.Utf8BomLength(span)..];
-        var ascii = Ascii.IsValid(span);
-        if (plan.Word && !ascii)
-        {
-            return false;
-        }
-
-        if (!ascii && !System.Text.Unicode.Utf8.IsValid(span))
-        {
-            return false;
-        }
-
-        if (!plan.Literals!.TryAsciiOr(plan.IgnoreCase, out var any, out var each, out var lengths))
+        if (!plan.CountLinesOnly || plan.WantsContext)
         {
             return false;
         }
 
         var limit = plan.MaxCount ?? int.MaxValue;
-        if (limit <= 0 || span.Length == 0 || lengths.Length == 0)
+        span = span[TextFiles.Utf8BomLength(span)..];
+        if (plan.LineScanner is { } scanner)
         {
+            // -m already counted these lines while the file was being read.
+            if (!plan.Invert && _state is { Active: true, NonAscii: false } state)
+            {
+                lines = state.MatchedLines;
+                return true;
+            }
+
+            if (plan.IgnoreCase && !Ascii.IsValid(span))
+            {
+                return false;
+            }
+
+            if (plan.Invert)
+            {
+                var total = span.Count((byte)'\n') + (!span.IsEmpty && span[^1] != (byte)'\n' ? 1 : 0);
+                lines = Math.Min(limit, total - CountLines(scanner, span, int.MaxValue));
+                return true;
+            }
+
+            lines = CountLines(scanner, span, limit);
             return true;
         }
 
-        lines = plan.Word
-            ? CountWordLines(span, any, each, lengths, limit)
-            : CountLines(any, span, limit);
+        if (!plan.Word || !CanHandle(plan) || !Ascii.IsValid(span)
+            || !plan.Literals!.TryAsciiOr(plan.IgnoreCase, out var any, out var each, out var lengths))
+        {
+            return false;
+        }
+
+        lines = CountWordLines(span, any, each, lengths, limit);
         return true;
     }
 
@@ -352,7 +399,98 @@ internal static class ByteConfirm
     }
 
     /// <summary>
-    /// One output row per matching line, in file order, for a single literal. A line with
+    /// True when some line does not contain <paramref name="scanner"/>. Empty input has
+    /// no lines. Only the current line is searched, so a miss on the first line does
+    /// not read the rest of the needle scan.
+    /// </summary>
+    private static bool HasNonMatchingLine(SimdLiteralScanner scanner, ReadOnlySpan<byte> span)
+    {
+        var index = 0;
+        while (index < span.Length)
+        {
+            var newline = span[index..].IndexOf((byte)'\n');
+            var lineEnd = newline < 0 ? span.Length : index + newline;
+            if (scanner.IndexOfAny(span[index..lineEnd]) < 0)
+            {
+                return true;
+            }
+
+            if (newline < 0)
+            {
+                return false;
+            }
+
+            index = lineEnd + 1;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// One row per line that does not contain the needle. Column is 1. A trailing CR
+    /// is not part of the line. False when a printed line would not round-trip through
+    /// the UTF-8 decoder, so the string path can emit U+FFFD instead.
+    /// </summary>
+    private static bool CollectRawInverted(
+        ReadOnlySpan<byte> span,
+        MatchPlan plan,
+        SimdLiteralScanner scanner,
+        RawSink raw)
+    {
+        if (!Ascii.IsValid(span) && !System.Text.Unicode.Utf8.IsValid(span))
+        {
+            return false;
+        }
+
+        var limit = plan.MaxCount ?? int.MaxValue;
+        var line = 1;
+        var index = 0;
+        var nextHit = NextHit(scanner, span, 0);
+        while (index < span.Length && raw.Rows.Count < limit)
+        {
+            var newline = span[index..].IndexOf((byte)'\n');
+            var lineEnd = newline < 0 ? span.Length : index + newline;
+            if (nextHit >= 0 && nextHit < index)
+            {
+                nextHit = NextHit(scanner, span, index);
+            }
+
+            var matches = nextHit >= index && nextHit < lineEnd;
+            if (!matches)
+            {
+                var contentEnd = lineEnd;
+                if (contentEnd > index && span[contentEnd - 1] == (byte)'\r')
+                {
+                    contentEnd--;
+                }
+
+                raw.Add(span[index..contentEnd], line, 1, index);
+            }
+            else
+            {
+                nextHit = NextHit(scanner, span, newline < 0 ? span.Length : lineEnd + 1);
+            }
+
+            line++;
+            index = newline < 0 ? span.Length : lineEnd + 1;
+        }
+
+        return true;
+    }
+
+    private static int NextHit(SimdLiteralScanner scanner, ReadOnlySpan<byte> span, int from)
+    {
+        if ((uint)from >= (uint)span.Length)
+        {
+            return -1;
+        }
+
+        var relative = scanner.IndexOfAny(span[from..]);
+        return relative < 0 ? -1 : from + relative;
+    }
+
+    /// <summary>
+    /// One output row per matching line, in file order, across all literals. A line with
     /// several hits reports the first one, and the line body is copied as-is. False when a
     /// printed line is not valid UTF-8 and the decoded path must confirm instead.
     /// </summary>
@@ -375,17 +513,14 @@ internal static class ByteConfirm
                 return true;
             }
 
-            // Hits are in order, so the line cursor only moves forward.
-            while (true)
+            // Sparse matches can skip thousands of lines. Count LF in SIMD and
+            // search backward for the last one instead of visiting each line.
+            var skipped = span[lineStart..index];
+            var last = skipped.LastIndexOf((byte)'\n');
+            if (last >= 0)
             {
-                var gap = span[lineStart..index].IndexOf((byte)'\n');
-                if (gap < 0)
-                {
-                    break;
-                }
-
-                lineStart += gap + 1;
-                line++;
+                line += skipped[..(last + 1)].Count((byte)'\n');
+                lineStart += last + 1;
             }
 
             var newline = span[index..].IndexOf((byte)'\n');
@@ -403,7 +538,7 @@ internal static class ByteConfirm
                 return false;
             }
 
-            raw.Add(lineSpan, line, ascii ? index - lineStart + 1 : TextFiles.Column(span, lineStart, index));
+            raw.Add(lineSpan, line, ascii ? index - lineStart + 1 : TextFiles.Column(span, lineStart, index), lineStart);
 
             if (newline < 0)
             {
@@ -514,7 +649,8 @@ internal static class ByteConfirm
                 }
             }
 
-            if (hits.Count > 1)
+            // A single scanner already produces strictly increasing offsets.
+            if (lengths.Length > 1 && hits.Count > 1)
             {
                 hits.Sort(static (left, right) =>
                 {
@@ -562,19 +698,27 @@ internal static class ByteConfirm
         // Byte offsets stop being character offsets on a non-ASCII line, and only that
         // line's column is counted in characters.
         var sharedLine = 0;
-        var sharedStart = 0;
+        var columnFrom = 0;
+        var utf16Column = 1;
         var sharedAscii = true;
         string? sharedText = null;
         IReadOnlyList<ContextLine>? sharedBefore = null;
         IReadOnlyList<ContextLine>? sharedAfter = null;
+        var lineNumber = 1;
         foreach (var hit in hits)
         {
-            var (line, column) = LineMap.Map(starts, hit.Index);
-            if (sharedText == null || line != sharedLine)
+            while (lineNumber < starts.Length && starts[lineNumber] <= hit.Index)
             {
-                sharedLine = line;
-                sharedStart = LineStart(starts, line);
-                var (textStart, textEnd) = LineBounds(span, starts, line);
+                lineNumber++;
+            }
+
+            var column = hit.Index - starts[lineNumber - 1] + 1;
+            if (sharedText == null || lineNumber != sharedLine)
+            {
+                sharedLine = lineNumber;
+                columnFrom = starts[lineNumber - 1];
+                utf16Column = 1;
+                var (textStart, textEnd) = LineBounds(span, starts, lineNumber);
                 var lineSpan = span[textStart..textEnd];
                 sharedAscii = Ascii.IsValid(lineSpan);
                 if (!sharedAscii && !System.Text.Unicode.Utf8.IsValid(lineSpan))
@@ -584,17 +728,21 @@ internal static class ByteConfirm
                 }
 
                 sharedText = plan.NeedLineText ? Text(lineSpan) : "";
-                (sharedBefore, sharedAfter) = Context(span, starts, lineCount, line, plan);
+                (sharedBefore, sharedAfter) = Context(span, starts, lineCount, lineNumber, plan);
             }
 
             if (!sharedAscii)
             {
-                column = TextFiles.Column(span, sharedStart, hit.Index);
+                // ASCII needles always start on a UTF-8 boundary. Count only the
+                // new interval, even on a minified line with thousands of hits.
+                utf16Column += Encoding.UTF8.GetCharCount(span[columnFrom..hit.Index]);
+                columnFrom = hit.Index;
+                column = utf16Column;
             }
 
             matches.Add(new SearchMatch(
                 relativePath,
-                line,
+                lineNumber,
                 column,
                 plan.NeedMatchText ? Text(span.Slice(hit.Index, hit.Length)) : "",
                 sharedText,
@@ -849,7 +997,10 @@ internal static class ByteConfirm
 
         private int _afterLines;
 
-        private int _matchedLines;
+        public int MatchedLines { get; private set; }
+
+        private int _validated;
+        private bool _existenceOnly;
 
         private bool _awaitingLineEnd;
 
@@ -861,14 +1012,16 @@ internal static class ByteConfirm
 
         private int _afterSeen;
 
-        public void Arm(SimdLiteralScanner scanner, int maxLength, int lineLimit, int afterLines)
+        public void Arm(SimdLiteralScanner scanner, int maxLength, int lineLimit, int afterLines, bool existenceOnly)
         {
             _scanner = scanner;
+            _existenceOnly = existenceOnly;
             _maxLength = Math.Max(1, maxLength);
             _lineLimit = Math.Max(1, lineLimit);
             _afterLines = Math.Max(0, afterLines);
             _scan = 0;
-            _matchedLines = 0;
+            MatchedLines = 0;
+            _validated = 0;
             _awaitingLineEnd = false;
             _collectingAfter = false;
             _afterScan = 0;
@@ -899,6 +1052,7 @@ internal static class ByteConfirm
                     {
                         if (!endOfFile)
                         {
+                            _holdIndex = span.Length;
                             return false;
                         }
 
@@ -929,25 +1083,34 @@ internal static class ByteConfirm
                 }
 
                 var idx = _scan + rel;
-                if (!Ascii.IsValid(span[..(idx + 1)]))
+                // A case-sensitive ASCII substring proves existence even within
+                // UTF-8. No need to read the rest of a very long matching line.
+                if (_existenceOnly)
+                {
+                    Hit = idx;
+                    return true;
+                }
+
+                if (!Ascii.IsValid(span[_validated..(idx + 1)]))
                 {
                     NonAscii = true;
                     return false;
                 }
 
+                _validated = idx + 1;
                 if (Hit < 0)
                 {
                     Hit = idx;
                 }
 
-                _matchedLines++;
+                MatchedLines++;
                 var newline = span[idx..].IndexOf((byte)'\n');
                 if (newline < 0)
                 {
                     if (!endOfFile)
                     {
                         _awaitingLineEnd = true;
-                        _holdIndex = idx;
+                        _holdIndex = span.Length;
                         return false;
                     }
 
@@ -963,7 +1126,7 @@ internal static class ByteConfirm
 
         private bool FinishMatchingLine(ReadOnlySpan<byte> span, int lineEnd, bool endOfFile)
         {
-            if (_matchedLines < _lineLimit)
+            if (MatchedLines < _lineLimit)
             {
                 _scan = lineEnd;
                 return false;

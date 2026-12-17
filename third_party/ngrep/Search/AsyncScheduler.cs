@@ -23,9 +23,8 @@ internal readonly record struct ConfirmResult(bool Examined, bool Matched, bool 
 internal readonly record struct EmitJob(ConfirmFile File);
 
 /// <summary>
-/// Walks and confirms on task workers. Directory listing stays on the producer task.
-/// Each worker reads with <see cref="RandomAccess.ReadAsync"/> and then runs the
-/// synchronous SIMD and byte-automaton matcher. This is the only search scheduler.
+/// The streaming CLI shares directory and file work between workers.
+/// The collecting API uses a producer and a bounded channel.
 /// </summary>
 internal static class AsyncScheduler
 {
@@ -94,9 +93,7 @@ internal static class AsyncScheduler
     /// as soon as that file is confirmed. The walk is not collected or sorted first.
     /// One worker is a depth-first walk. More workers list sibling directories and read
     /// files at the same time, and they print in completion order.
-    /// Cancel stops new directories and new reads. A read already in
-    /// <see cref="RandomAccess.ReadAsync"/> finishes its current chunk
-    /// (<c>CancellationToken.None</c> there; the token is checked between chunks).
+    /// Cancellation stops new directories and reads, including within a file batch.
     /// </summary>
     public static async Task EmitScan(
         string walkRoot,
@@ -256,13 +253,25 @@ internal static class AsyncScheduler
                                 continue;
                             }
 
-                            if (work.IsFile)
+                            if (work.Files.Array != null)
                             {
-                                Scan(work.File);
+                                foreach (var file in work.Files)
+                                {
+                                    if (queue.Halted || cancellation.IsCancellationRequested)
+                                    {
+                                        break;
+                                    }
+
+                                    if (filter.Accepts(file.RelativePath) && !Scan(new ConfirmFile(file.FullPath, file.RelativePath)))
+                                    {
+                                        break;
+                                    }
+                                }
                             }
                             else
                             {
-                                TreeWalker.Collect(work.Dir, options, stats, files, children, cancellation);
+                                // Parallel output already follows completion order.
+                                TreeWalker.Collect(work.Dir, options, stats, files, children, cancellation, ordered: false);
                                 foreach (var child in children)
                                 {
                                     if (!queue.PushDir(child))
@@ -272,21 +281,21 @@ internal static class AsyncScheduler
                                     }
                                 }
 
-                                if (queue.Halted)
+                                if (queue.Halted || files.Count == 0)
                                 {
                                     continue;
                                 }
 
-                                foreach (var file in files)
+                                // The lister reuses its List. Share a single snapshot among
+                                // small ranges so that a flat directory still feeds every
+                                // worker, without a stack node and wakeup per tiny file.
+                                var snapshot = files.ToArray();
+                                var size = Math.Clamp(snapshot.Length / workers, 1, 16);
+                                for (var first = 0; first < snapshot.Length; first += size)
                                 {
-                                    if (!filter.Accepts(file.RelativePath))
+                                    var count = Math.Min(size, snapshot.Length - first);
+                                    if (!queue.PushFiles(new ArraySegment<WalkedFile>(snapshot, first, count)))
                                     {
-                                        continue;
-                                    }
-
-                                    if (!queue.PushFile(new ConfirmFile(file.FullPath, file.RelativePath)))
-                                    {
-                                        queue.Stop();
                                         break;
                                     }
                                 }
@@ -361,23 +370,11 @@ internal static class AsyncScheduler
 
         public Exception? Failure => Volatile.Read(ref _failure);
 
-        public bool PushDir(WalkDir dir) => Push(new Work(false, dir, default));
+        public bool PushDir(WalkDir dir) => Push(new Work(dir, default));
 
-        public bool PushFile(ConfirmFile file) => Push(new Work(true, default, file));
+        public bool PushFiles(ArraySegment<WalkedFile> files) => Push(new Work(default, files));
 
-        public bool Take(out Work work)
-        {
-            try
-            {
-                work = _items.Take();
-                return true;
-            }
-            catch (InvalidOperationException)
-            {
-                work = default;
-                return false;
-            }
-        }
+        public bool Take(out Work work) => _items.TryTake(out work, Timeout.Infinite);
 
         public void FinishedOne()
         {
@@ -434,7 +431,7 @@ internal static class AsyncScheduler
         }
     }
 
-    private readonly record struct Work(bool IsFile, WalkDir Dir, ConfirmFile File);
+    private readonly record struct Work(WalkDir Dir, ArraySegment<WalkedFile> Files);
 
     private static async Task<List<SearchMatch>> ScanSequential(
         WalkDir root,

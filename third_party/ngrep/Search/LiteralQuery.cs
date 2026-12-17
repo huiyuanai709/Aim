@@ -91,17 +91,7 @@ internal sealed class LiteralQuery
             return false;
         }
 
-        foreach (var length in _orLengths)
-        {
-            if (length == 0)
-            {
-                any = null!;
-                each = null;
-                lengths = [];
-                return false;
-            }
-        }
-
+        // TryOrNeedles uses TryAscii, which rejects empty literals at construction.
         any = ignoreCase ? _anyInsensitive! : _anySensitive;
         each = ignoreCase ? _eachInsensitive : _eachSensitive;
         lengths = _orLengths;
