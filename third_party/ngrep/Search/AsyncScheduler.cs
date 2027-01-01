@@ -121,7 +121,7 @@ internal static class AsyncScheduler
             return;
         }
 
-        await EmitParallel(root, options, stats, filter, workers, cancellation, collect, onFile, emitEmpty, stopOnMatch, serializeEmit);
+        EmitParallel(root, options, stats, filter, workers, cancellation, collect, onFile, emitEmpty, stopOnMatch, serializeEmit);
     }
 
     private static async Task EmitSequential(
@@ -143,14 +143,9 @@ internal static class AsyncScheduler
         {
             cancellation.ThrowIfCancellationRequested();
             var dir = stack.Pop();
-            TreeWalker.Collect(dir, options, stats, files, children, cancellation);
+            TreeWalker.Collect(dir, options, stats, files, children, cancellation, filter: filter);
             foreach (var file in files)
             {
-                if (!filter.Accepts(file.RelativePath))
-                {
-                    continue;
-                }
-
                 cancellation.ThrowIfCancellationRequested();
                 var local = new List<SearchMatch>();
                 var confirm = new ConfirmFile(file.FullPath, file.RelativePath);
@@ -174,7 +169,7 @@ internal static class AsyncScheduler
         }
     }
 
-    private static async Task EmitParallel(
+    private static void EmitParallel(
         WalkDir root,
         WalkOptions options,
         WalkStats stats,
@@ -187,250 +182,111 @@ internal static class AsyncScheduler
         bool stopOnMatch,
         bool serializeEmit)
     {
-        using var queue = new WorkQueue();
-        using var registration = cancellation.UnsafeRegister(static state => ((WorkQueue)state!).Stop(), queue);
-        if (!queue.PushDir(root))
-        {
-            cancellation.ThrowIfCancellationRequested();
-            return;
-        }
-
         // Match output formats on the worker and locks only while writing that file.
         // Quiet counts with atomics and does not take a lock. Other callbacks still
         // share one lock across the whole callback, which is what keeps a hand-written
         // batch delegate single-threaded.
         var emitGate = serializeEmit ? new object() : null;
-        // A quiet hit is a short search. One worker runs on this thread so the first
-        // directory is listed without waiting for the pool. The others still run, so a
-        // full-tree miss keeps the parallel walk.
-        void Worker()
+        WorkQueue<Work> queue = null!;
+        queue = new WorkQueue<Work>(workers, Worker);
+        using var registration = cancellation.UnsafeRegister(static state => ((WorkQueue<Work>)state!).Stop(), queue);
+        queue.Push(0, new Work(root, default));
+        queue.Run();
+        cancellation.ThrowIfCancellationRequested();
+
+        void Worker(int index)
         {
-                var files = new List<WalkedFile>(32);
-                var children = new List<WalkDir>(8);
-                var local = new List<SearchMatch>(4);
-
-                bool Scan(ConfirmFile file)
-                {
-                    local.Clear();
-                    var pending = collect(file, local, cancellation);
-                    var result = pending.IsCompletedSuccessfully
-                        ? pending.Result
-                        : pending.AsTask().GetAwaiter().GetResult();
-                    var printable = result.Matched || result.Lines > 0 || result.RawBody != null || local.Count > 0;
-                    if (emitEmpty || printable)
-                    {
-                        if (emitGate != null)
-                        {
-                            lock (emitGate)
-                            {
-                                onFile(file, local, result);
-                            }
-                        }
-                        else
-                        {
-                            onFile(file, local, result);
-                        }
-                    }
-
-                    if (stopOnMatch && printable)
-                    {
-                        queue.Stop();
-                        return false;
-                    }
-
-                    return true;
-                }
-
+            var files = new List<WalkedFile>(32);
+            var children = new List<WalkDir>(8);
+            var local = new List<SearchMatch>(4);
+            while (queue.Take(index, out var work))
+            {
                 try
                 {
-                    while (queue.Take(out var work))
+                    if (work.Files.Array != null)
                     {
-                        try
+                        foreach (var file in work.Files)
                         {
-                            if (queue.Halted || cancellation.IsCancellationRequested)
+                            if (queue.Halted || !Scan(new ConfirmFile(file.FullPath, file.RelativePath), local))
                             {
-                                queue.Stop();
-                                continue;
-                            }
-
-                            if (work.Files.Array != null)
-                            {
-                                foreach (var file in work.Files)
-                                {
-                                    if (queue.Halted || cancellation.IsCancellationRequested)
-                                    {
-                                        break;
-                                    }
-
-                                    if (filter.Accepts(file.RelativePath) && !Scan(new ConfirmFile(file.FullPath, file.RelativePath)))
-                                    {
-                                        break;
-                                    }
-                                }
-                            }
-                            else
-                            {
-                                // Parallel output already follows completion order.
-                                TreeWalker.Collect(work.Dir, options, stats, files, children, cancellation, ordered: false);
-                                foreach (var child in children)
-                                {
-                                    if (!queue.PushDir(child))
-                                    {
-                                        queue.Stop();
-                                        break;
-                                    }
-                                }
-
-                                if (queue.Halted || files.Count == 0)
-                                {
-                                    continue;
-                                }
-
-                                // The lister reuses its List. Share a single snapshot among
-                                // small ranges so that a flat directory still feeds every
-                                // worker, without a stack node and wakeup per tiny file.
-                                var snapshot = files.ToArray();
-                                var size = Math.Clamp(snapshot.Length / workers, 1, 16);
-                                for (var first = 0; first < snapshot.Length; first += size)
-                                {
-                                    var count = Math.Min(size, snapshot.Length - first);
-                                    if (!queue.PushFiles(new ArraySegment<WalkedFile>(snapshot, first, count)))
-                                    {
-                                        break;
-                                    }
-                                }
+                                break;
                             }
                         }
-                        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
-                        {
-                            queue.Stop();
-                        }
-                        catch (Exception ex)
-                        {
-                            queue.Fail(ex);
-                        }
-                        finally
-                        {
-                            queue.FinishedOne();
-                        }
+
+                        continue;
+                    }
+
+                    // Parallel output already follows completion order.
+                    TreeWalker.Collect(work.Dir, options, stats, files, children, cancellation, ordered: false, filter);
+                    foreach (var child in children)
+                    {
+                        queue.Push(index, new Work(child, default));
+                    }
+
+                    if (files.Count == 0)
+                    {
+                        continue;
+                    }
+
+                    // The lister reuses its List. Share a single snapshot among
+                    // small ranges so that a flat directory still feeds every
+                    // worker, without an item and a wakeup per tiny file.
+                    var snapshot = files.ToArray();
+                    var size = Math.Clamp(snapshot.Length / workers, 1, 16);
+                    for (var first = 0; first < snapshot.Length; first += size)
+                    {
+                        queue.Push(index, new Work(default, new ArraySegment<WalkedFile>(snapshot, first, Math.Min(size, snapshot.Length - first))));
                     }
                 }
-                catch (Exception ex) when (ex is not OperationCanceledException)
+                catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+                {
+                    queue.Stop();
+                }
+                catch (Exception ex)
                 {
                     queue.Fail(ex);
                 }
-        }
-
-        var inline = stopOnMatch && workers > 1;
-        var tasks = new Task[inline ? workers - 1 : workers];
-        for (var i = 0; i < tasks.Length; i++)
-        {
-            tasks[i] = Task.Run(Worker);
-        }
-
-        if (inline)
-        {
-            Worker();
-        }
-
-        try
-        {
-            if (tasks.Length > 0)
-            {
-                await Task.WhenAll(tasks);
-            }
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            queue.Fail(ex);
-        }
-
-        if (queue.Failure != null)
-        {
-            throw queue.Failure;
-        }
-
-        cancellation.ThrowIfCancellationRequested();
-    }
-
-    /// <summary>
-    /// Directories and files share one stack. The worker that lists a directory pushes
-    /// its files and subdirectories, and every worker both lists and searches, so a
-    /// flat directory is not stuck behind a single lister and a channel hop.
-    /// </summary>
-    private sealed class WorkQueue : IDisposable
-    {
-        private readonly BlockingCollection<Work> _items = new(new ConcurrentStack<Work>());
-        private int _pending;
-        private int _halt;
-        private int _completed;
-        private Exception? _failure;
-
-        public bool Halted => Volatile.Read(ref _halt) != 0;
-
-        public Exception? Failure => Volatile.Read(ref _failure);
-
-        public bool PushDir(WalkDir dir) => Push(new Work(dir, default));
-
-        public bool PushFiles(ArraySegment<WalkedFile> files) => Push(new Work(default, files));
-
-        public bool Take(out Work work) => _items.TryTake(out work, Timeout.Infinite);
-
-        public void FinishedOne()
-        {
-            if (Interlocked.Decrement(ref _pending) == 0)
-            {
-                Complete();
-            }
-        }
-
-        public void Stop()
-        {
-            Volatile.Write(ref _halt, 1);
-            Complete();
-        }
-
-        public void Fail(Exception ex)
-        {
-            Interlocked.CompareExchange(ref _failure, ex, null);
-            Stop();
-        }
-
-        public void Dispose() => _items.Dispose();
-
-        private bool Push(Work work)
-        {
-            if (Volatile.Read(ref _halt) != 0 || Volatile.Read(ref _completed) != 0)
-            {
-                return false;
-            }
-
-            Interlocked.Increment(ref _pending);
-            try
-            {
-                _items.Add(work);
-                return true;
-            }
-            catch (InvalidOperationException)
-            {
-                if (Interlocked.Decrement(ref _pending) == 0)
+                finally
                 {
-                    Complete();
+                    queue.Finish();
                 }
-
-                return false;
             }
         }
 
-        private void Complete()
+        bool Scan(ConfirmFile file, List<SearchMatch> local)
         {
-            if (Interlocked.Exchange(ref _completed, 1) == 0)
+            local.Clear();
+            var pending = collect(file, local, cancellation);
+            var result = pending.IsCompletedSuccessfully
+                ? pending.Result
+                : pending.AsTask().GetAwaiter().GetResult();
+            var printable = result.Matched || result.Lines > 0 || result.RawBody != null || local.Count > 0;
+            if (emitEmpty || printable)
             {
-                _items.CompleteAdding();
+                if (emitGate != null)
+                {
+                    lock (emitGate)
+                    {
+                        onFile(file, local, result);
+                    }
+                }
+                else
+                {
+                    onFile(file, local, result);
+                }
             }
+
+            if (stopOnMatch && printable)
+            {
+                queue.Stop();
+                return false;
+            }
+
+            return true;
         }
     }
 
+    /// <summary>A directory to list, or some of the files of one. The worker that lists a directory pushes both.</summary>
     private readonly record struct Work(WalkDir Dir, ArraySegment<WalkedFile> Files);
 
     private static async Task<List<SearchMatch>> ScanSequential(
@@ -451,14 +307,9 @@ internal static class AsyncScheduler
         {
             cancellation.ThrowIfCancellationRequested();
             var dir = stack.Pop();
-            TreeWalker.Collect(dir, options, stats, files, children, cancellation);
+            TreeWalker.Collect(dir, options, stats, files, children, cancellation, filter: filter);
             foreach (var file in files)
             {
-                if (!filter.Accepts(file.RelativePath))
-                {
-                    continue;
-                }
-
                 cancellation.ThrowIfCancellationRequested();
                 var before = matches.Count;
                 await collect(new ConfirmFile(file.FullPath, file.RelativePath), matches, cancellation);
@@ -498,13 +349,10 @@ internal static class AsyncScheduler
             }
 
             var dir = stack.Pop();
-            TreeWalker.Collect(dir, options, stats, files, children, cancellation);
+            TreeWalker.Collect(dir, options, stats, files, children, cancellation, filter: filter);
             foreach (var file in files)
             {
-                if (filter.Accepts(file.RelativePath))
-                {
-                    yield return new ConfirmFile(file.FullPath, file.RelativePath);
-                }
+                yield return new ConfirmFile(file.FullPath, file.RelativePath);
             }
 
             for (var i = children.Count - 1; i >= 0; i--)

@@ -80,7 +80,7 @@ internal sealed class GlobFilter
         return new GlobFilter(entries, anyInclude);
     }
 
-    public bool Accepts(string relativePath)
+    public bool Accepts(ReadOnlySpan<char> relativePath)
     {
         if (_entries.Length == 0)
         {

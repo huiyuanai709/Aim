@@ -9,10 +9,18 @@ namespace Ngrep.Text;
 internal static class TextFiles
 {
     public const int BinaryProbeLength = 8192;
-    public const long MaxFileBytes = 32L * 1024L * 1024L;
+
+    /// <summary>
+    /// The largest text that is searched in one piece. A .NET string holds just under 2^30 characters, and a
+    /// character needs at least one byte.
+    /// </summary>
+    public const int MaxTextBytes = 0x3FFF_FFC0;
+
+    /// <summary>A longer file is searched in windows when the pattern allows it (<c>LargeFile</c>).</summary>
+    public const int SplitBytes = 4 * 1024 * 1024;
 
     /// <summary>At this size a warm file is cheaper to map than to copy into a pooled buffer.</summary>
-    public const int MmapThreshold = 256 * 1024;
+    public const int MmapThreshold = 1024 * 1024;
 
     public static bool IsBinary(ReadOnlySpan<byte> bytes)
     {
@@ -63,7 +71,7 @@ internal static class TextFiles
 
     /// <param name="searchBinary">
     /// When true, a NUL in the first 8 KiB does not skip the file. <c>--binary</c>, <c>-a</c>/<c>--text</c>, and <c>-uuu</c> set this.
-    /// The 32 MiB cap still applies.
+    /// The size limit still applies.
     /// </param>
     public static ValueTask<PooledBytes> ReadAsync(string path, ReadStop? stop, CancellationToken cancellation, bool searchBinary) =>
         ReadAsync(path, stop, cancellation, 64 * 1024, searchBinary);
@@ -168,7 +176,7 @@ internal static class TextFiles
                     }
 
                     knownLength = lengthLong;
-                    if (lengthLong > MaxFileBytes)
+                    if (lengthLong > MaxTextBytes)
                     {
                         return PooledBytes.TooLarge();
                     }
@@ -179,7 +187,6 @@ internal static class TextFiles
                     }
 
                     if (lengthLong >= MmapThreshold
-                        && lengthLong <= int.MaxValue
                         && TryMap(path, (int)lengthLong, stop, searchBinary, out var mapped))
                     {
                         if (cancellation.IsCancellationRequested)
@@ -279,7 +286,7 @@ internal static class TextFiles
     /// syscall instead of a dispatch and a continuation, which is most of the per-file
     /// overhead on a tree of small files. Stdin keeps the async form.
     /// </summary>
-    public static PooledBytes Read(string path, ReadStop? stop, bool searchBinary, CancellationToken cancellation, int initialBuffer = 128 * 1024)
+    public static PooledBytes Read(string path, ReadStop? stop, bool searchBinary, CancellationToken cancellation, int maxBytes = MaxTextBytes, int initialBuffer = 128 * 1024)
     {
         SafeFileHandle? handle = null;
         try
@@ -290,7 +297,7 @@ internal static class TextFiles
             // call for every small file that finishes in one read.
             var options = OperatingSystem.IsLinux() ? FileOptions.None : FileOptions.SequentialScan;
             handle = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.Read, options);
-            return ReadFrom(handle, path, stop, searchBinary, cancellation, initialBuffer);
+            return ReadFrom(handle, path, stop, searchBinary, cancellation, maxBytes, initialBuffer);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -302,7 +309,7 @@ internal static class TextFiles
         }
     }
 
-    private static PooledBytes ReadFrom(SafeFileHandle handle, string path, ReadStop? stop, bool searchBinary, CancellationToken cancellation, int initialBuffer)
+    private static PooledBytes ReadFrom(SafeFileHandle handle, string path, ReadStop? stop, bool searchBinary, CancellationToken cancellation, int maxBytes, int initialBuffer)
     {
         var first = Math.Max(initialBuffer, BinaryProbeLength);
         byte[]? buffer = null;
@@ -325,7 +332,7 @@ internal static class TextFiles
                     }
 
                     knownLength = lengthLong;
-                    if (lengthLong > MaxFileBytes)
+                    if (lengthLong > maxBytes)
                     {
                         return PooledBytes.TooLarge();
                     }
@@ -336,7 +343,6 @@ internal static class TextFiles
                     }
 
                     if (lengthLong >= MmapThreshold
-                        && lengthLong <= int.MaxValue
                         && TryMap(path, (int)lengthLong, stop, searchBinary, out var mapped))
                     {
                         return mapped;
@@ -418,15 +424,15 @@ internal static class TextFiles
     }
 
     /// <summary>
-    /// Reads stdin (or another stream) with the same NUL probe, early stop, and 32 MiB cap as a file.
+    /// Reads stdin (or another stream) with the same NUL probe, early stop, and size limit as a file.
     /// A stream has no length, so the cap is a byte past <paramref name="maxBytes"/> rather than a stat.
     /// Nothing is mapped. The stream is left open; process stdin must stay open for the rest of the process.
     /// </summary>
     internal static ValueTask<PooledBytes> ReadStreamAsync(Stream stream, ReadStop? stop, CancellationToken cancellation) =>
-        ReadStreamAsync(stream, stop, cancellation, MaxFileBytes, searchBinary: false);
+        ReadStreamAsync(stream, stop, cancellation, MaxTextBytes, searchBinary: false);
 
     internal static ValueTask<PooledBytes> ReadStreamAsync(Stream stream, ReadStop? stop, CancellationToken cancellation, bool searchBinary) =>
-        ReadStreamAsync(stream, stop, cancellation, MaxFileBytes, searchBinary);
+        ReadStreamAsync(stream, stop, cancellation, MaxTextBytes, searchBinary);
 
     internal static async ValueTask<PooledBytes> ReadStreamAsync(Stream stream, ReadStop? stop, CancellationToken cancellation, long maxBytes, bool searchBinary = false)
     {
@@ -649,6 +655,10 @@ internal sealed class PooledBytes : IDisposable
         return pooled;
     }
 
+    /// <summary>A part of a mapping that something else keeps alive.</summary>
+    public static unsafe PooledBytes Borrowed(byte* pointer, int length) =>
+        new(ReadKind.Ok, null, length) { _pointer = pointer, _held = 1 };
+
     public static PooledBytes TooLarge() => new(ReadKind.TooLarge, null, 0);
 
     public static PooledBytes Binary() => new(ReadKind.Binary, null, 0);
@@ -676,6 +686,97 @@ internal sealed class PooledBytes : IDisposable
         _view = null;
         _map?.Dispose();
         _map = null;
+    }
+}
+
+/// <summary>Random access to a file of any length: mapped when that works, and read into pooled buffers when not.</summary>
+internal sealed class FileWindows : IDisposable
+{
+    private readonly SafeFileHandle _handle;
+    private readonly MemoryMappedFile? _map;
+    private readonly MemoryMappedViewAccessor? _view;
+    private readonly unsafe byte* _pointer;
+
+    public unsafe FileWindows(string path)
+    {
+        _handle = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        try
+        {
+            Length = RandomAccess.GetLength(_handle);
+            _map = MemoryMappedFile.CreateFromFile(path, FileMode.Open, mapName: null, capacity: Length, MemoryMappedFileAccess.Read);
+            _view = _map.CreateViewAccessor(0, Length, MemoryMappedFileAccess.Read);
+            _view.SafeMemoryMappedViewHandle.AcquirePointer(ref _pointer);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            _view?.Dispose();
+            _map?.Dispose();
+            _pointer = null;
+        }
+    }
+
+    public long Length { get; }
+
+    /// <summary>The caller disposes the result before this.</summary>
+    public unsafe PooledBytes Read(long offset, int count)
+    {
+        if (_pointer != null)
+        {
+            return PooledBytes.Borrowed(_pointer + offset, count);
+        }
+
+        var buffer = ArrayPool<byte>.Shared.Rent(count);
+        try
+        {
+            return PooledBytes.Ok(buffer, Fill(offset, buffer.AsSpan(0, count)));
+        }
+        catch
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+            throw;
+        }
+    }
+
+    /// <summary>Returns the bytes copied, which is less than asked for only at the end of the file.</summary>
+    public unsafe int Copy(long offset, Span<byte> target)
+    {
+        if (_pointer == null)
+        {
+            return Fill(offset, target);
+        }
+
+        var count = (int)Math.Min(target.Length, Length - offset);
+        new ReadOnlySpan<byte>(_pointer + offset, count).CopyTo(target);
+        return count;
+    }
+
+    private int Fill(long offset, Span<byte> target)
+    {
+        var filled = 0;
+        while (filled < target.Length)
+        {
+            var read = RandomAccess.Read(_handle, target[filled..], offset + filled);
+            if (read == 0)
+            {
+                break;
+            }
+
+            filled += read;
+        }
+
+        return filled;
+    }
+
+    public unsafe void Dispose()
+    {
+        if (_pointer != null)
+        {
+            _view!.SafeMemoryMappedViewHandle.ReleasePointer();
+        }
+
+        _view?.Dispose();
+        _map?.Dispose();
+        _handle.Dispose();
     }
 }
 

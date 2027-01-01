@@ -77,6 +77,9 @@ internal sealed class LiteralQuery
     /// </summary>
     public bool HasLinePrefilter { get; }
 
+    /// <summary>Every match ends with an ASCII literal, and they all have the same length.</summary>
+    public bool HasSuffix => _suffixLength >= 2;
+
     /// <summary>
     /// OR of ASCII needles (a literal query, or <c>foo|bar</c>). <paramref name="each"/>
     /// is null when there is a single needle and <paramref name="any"/> is that scan.
@@ -264,6 +267,25 @@ internal sealed class LiteralQuery
             // One byte later so a needle that overlaps itself is not skipped.
             from = index + 1;
         }
+    }
+
+    /// <summary>
+    /// One scan that visits every line a match can be on, for the longest ASCII literal of each alternative.
+    /// Null when an alternative has none of at least two bytes.
+    /// </summary>
+    public SimdLiteralScanner? LineScanner(bool ignoreCase)
+    {
+        if (!HasLinePrefilter)
+        {
+            return null;
+        }
+
+        var needles = _clauses
+            .Select(static clause => clause.Parts.Where(IsAsciiText).MaxBy(static part => part.Length)!)
+            .Distinct(StringComparer.Ordinal)
+            .Select(System.Text.Encoding.ASCII.GetBytes)
+            .ToArray();
+        return SimdLiteralScanner.Create(needles, ignoreCase);
     }
 
     /// <summary>

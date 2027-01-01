@@ -716,7 +716,7 @@ internal static partial class MachineOutput
         Console.WriteLine(Encoding.UTF8.GetString(stream.ToArray()));
     }
 
-    private static int LineOffset(SearchMatch match)
+    private static long LineOffset(SearchMatch match)
     {
         var column = match.Column > 0 ? match.Column - 1 : 0;
         var offset = match.Offset - column;

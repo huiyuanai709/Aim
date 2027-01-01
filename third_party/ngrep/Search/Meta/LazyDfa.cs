@@ -1,4 +1,7 @@
 using System.Buffers;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using Ngrep.Text;
 
 namespace Ngrep.Search;
 
@@ -14,6 +17,15 @@ internal sealed class LazyDfa
     private const int MaxStates = 4096;
     private const int MaxIncoming = 32;
 
+    // A forward transition: a match ends before this byte, the next state, and whether that state
+    // needs more than a table step.
+    private const int MatchBit = 1;
+    private const int SpecialBit = 1 << 15;
+    private const int StateMask = (MaxStates * 4) - 1;
+
+    /// <summary>A skip over fewer bytes than this, on average, is slower than stepping.</summary>
+    private const int MinSkip = 16;
+
     private readonly PikeProgram _pike;
     private readonly PikeProgram.Inst[] _insts;
     private readonly byte[] _classOf;
@@ -27,6 +39,8 @@ internal sealed class LazyDfa
     private readonly List<ClassPred>[] _classPred;
     private readonly SearchValues<byte>?[] _skip;
     private readonly int[] _anchored;
+    private readonly SimdClassWindow? _window;
+    private readonly bool[] _idle;
     private readonly int[][]? _revRows;
     private readonly ushort[]? _revFlatBytes;
     private readonly bool[]? _revSave;
@@ -47,6 +61,8 @@ internal sealed class LazyDfa
         List<ClassPred>[] classPred,
         SearchValues<byte>?[] skip,
         int[] anchored,
+        SimdClassWindow? window,
+        bool[] idle,
         int[][]? revRows,
         ushort[]? revFlatBytes,
         bool[]? revSave,
@@ -67,6 +83,8 @@ internal sealed class LazyDfa
         _classPred = classPred;
         _skip = skip;
         _anchored = anchored;
+        _window = window;
+        _idle = idle;
         _revRows = revRows;
         _revFlatBytes = revFlatBytes;
         _revSave = revSave;
@@ -77,6 +95,12 @@ internal sealed class LazyDfa
 
     /// <summary>No <c>^ $ \b \B \A \z</c>. Newline is an ordinary byte the pattern's classes do not match.</summary>
     internal bool ContextFree => _contextFree;
+
+    /// <summary>Every match has at least one byte.</summary>
+    internal bool NeverEmpty { get; private init; }
+
+    /// <summary>A table-driven scan finds the possible match starts, so no line filter is needed in front.</summary>
+    internal bool HasWindow => _window != null;
 
     public static bool TryCreate(PikeProgram pike, out LazyDfa dfa)
     {
@@ -139,6 +163,17 @@ internal sealed class LazyDfa
 
         var rows = builder.Rows;
         var skip = BuildSkips(rows, classOf);
+        var starts = StartClasses(insts, pike.AnchoredStart);
+        var window = SimdClassWindow.TryCreate(starts);
+        var idle = new bool[rows.Length];
+        if (window != null)
+        {
+            foreach (var initial in builder.Initial)
+            {
+                idle[initial] = true;
+            }
+        }
+
         int[][]? revRows = null;
         bool[]? revSave = null;
         int[]? revOrigin = null;
@@ -156,7 +191,7 @@ internal sealed class LazyDfa
         dfa = new LazyDfa(
             pike,
             classOf,
-            Expand(rows, classOf),
+            ExpandForward(rows, classOf, skip, idle),
             builder.EndMatch,
             builder.Initial,
             !anchors,
@@ -166,21 +201,30 @@ internal sealed class LazyDfa
             builder.ClassPred,
             skip,
             builder.Anchored,
+            window,
+            idle,
             revFlat ? null : revRows,
             revFlat && revRows != null ? Expand(revRows, classOf) : null,
             revSave,
             revOrigin,
             revSkip,
-            revFlat);
+            revFlat)
+        {
+            NeverEmpty = starts.Count > 0,
+        };
         return true;
     }
 
-    public void Collect(ReadOnlySpan<byte> text, bool allowNewline, bool stopAtFirst, List<ByteMatch> hits)
+    /// <param name="from">First position to search. The bytes before it are only context for <c>^</c> and <c>\b</c>.</param>
+    public void Collect(ReadOnlySpan<byte> text, bool allowNewline, bool stopAtFirst, List<ByteMatch> hits, int from = 0) =>
+        Collect(text, from, text.Length, allowNewline, stopAtFirst, hits);
+
+    /// <summary>Matches in <c>[from, limit)</c>. The limit is the end of the text or of a line.</summary>
+    internal void Collect(ReadOnlySpan<byte> text, int from, int limit, bool allowNewline, bool stopAtFirst, List<ByteMatch> hits)
     {
-        var from = 0;
-        while (from <= text.Length)
+        while (from <= limit)
         {
-            if (!NextMatch(text, from, out var start, out var end))
+            if (!NextMatch(text, from, limit, out var start, out var end))
             {
                 return;
             }
@@ -200,69 +244,19 @@ internal sealed class LazyDfa
         }
     }
 
-    private bool NextMatch(ReadOnlySpan<byte> text, int from, out int start, out int end)
+    internal bool NextMatch(ReadOnlySpan<byte> text, int from, int limit, out int start, out int end)
     {
         start = 0;
-        end = 0;
-        if ((uint)from > (uint)text.Length)
+        end = FirstEnd(text, from, limit);
+        if (end < 0)
         {
             return false;
         }
 
-        var state = _initial[Context(text, from)];
-        var lastEnd = -1;
-        var pos = from;
-        while (true)
-        {
-            if (_skip[state] is { } progress && pos < text.Length)
-            {
-                var rel = text[pos..].IndexOfAny(progress);
-                if (rel < 0)
-                {
-                    pos = text.Length;
-                }
-                else if (rel > 0)
-                {
-                    pos += rel;
-                }
-            }
-
-            if (pos >= text.Length)
-            {
-                if (_endMatch[state])
-                {
-                    lastEnd = pos;
-                }
-
-                break;
-            }
-
-            var packed = _forward[(state << 8) | text[pos]];
-            if ((packed & 1) != 0)
-            {
-                lastEnd = pos;
-            }
-
-            var next = packed >>> 1;
-            if (next == 0)
-            {
-                break;
-            }
-
-            state = next;
-            pos++;
-        }
-
-        if (lastEnd < 0)
-        {
-            return false;
-        }
-
-        end = lastEnd;
         start = MatchStart(text, end);
         if (start < from || start > end)
         {
-            if (!_pike.TryFind(text, from, out start, out var length))
+            if (!_pike.TryFind(text[..limit], from, out start, out var length))
             {
                 return false;
             }
@@ -270,7 +264,82 @@ internal sealed class LazyDfa
             end = start + length;
         }
 
-        return end >= start;
+        return true;
+    }
+
+    /// <summary>
+    /// Where the leftmost-first match at or after <paramref name="from"/> ends, or -1. The limit is the end
+    /// of the text or of a line.
+    /// </summary>
+    internal int FirstEnd(ReadOnlySpan<byte> text, int from, int limit) =>
+        Run(text, from, limit, _initial[Context(text, from)]);
+
+    /// <summary>Steps from <paramref name="state"/> until no thread is left. The last match end, or -1.</summary>
+    private int Run(ReadOnlySpan<byte> text, int from, int limit, int state)
+    {
+        ref var forward = ref MemoryMarshal.GetArrayDataReference(_forward);
+        ref var bytes = ref MemoryMarshal.GetReference(text);
+        var lastEnd = -1;
+        var pos = from;
+        var special = _skip[state] != null || _idle[state];
+        while (true)
+        {
+            if (special)
+            {
+                if (_idle[state])
+                {
+                    // No match is under way, so the next one starts where the window fits.
+                    var next = _window!.IndexOf(text[..limit], pos);
+                    if (next < 0)
+                    {
+                        return lastEnd;
+                    }
+
+                    if (next > pos)
+                    {
+                        pos = next;
+                        state = _initial[Context(text, pos)];
+                    }
+                }
+                else
+                {
+                    var gap = text[pos..limit].IndexOfAny(_skip[state]!);
+                    pos = gap < 0 ? limit : pos + gap;
+                }
+            }
+
+            int packed;
+            while (true)
+            {
+                if (pos >= limit)
+                {
+                    return _endMatch[state] ? limit : lastEnd;
+                }
+
+                packed = Unsafe.Add(ref forward, (nint)(uint)((state << 8) | Unsafe.Add(ref bytes, pos)));
+                if ((packed & (SpecialBit | MatchBit)) != 0)
+                {
+                    break;
+                }
+
+                state = packed >>> 1;
+                pos++;
+            }
+
+            if ((packed & MatchBit) != 0)
+            {
+                lastEnd = pos;
+            }
+
+            state = (packed & StateMask) >>> 1;
+            if (state == 0)
+            {
+                return lastEnd;
+            }
+
+            pos++;
+            special = (packed & SpecialBit) != 0;
+        }
     }
 
     /// <summary>
@@ -290,6 +359,72 @@ internal sealed class LazyDfa
         }
 
         return _revRows == null ? ReverseStart(text, end) : ReverseContext(text, end);
+    }
+
+    private static ushort[] ExpandForward(int[][] rows, byte[] classOf, SearchValues<byte>?[] skip, bool[] idle)
+    {
+        var dense = Expand(rows, classOf);
+        foreach (ref var packed in dense.AsSpan())
+        {
+            var next = packed >>> 1;
+            if (next == 0 || skip[next] != null || idle[next])
+            {
+                packed |= SpecialBit;
+            }
+        }
+
+        return dense;
+    }
+
+    /// <summary>
+    /// The bytes a match can have at each of its first positions, for as many positions as every match has.
+    /// Anchors count as always true, which only makes the classes larger.
+    /// </summary>
+    private static List<(ulong M0, ulong M1, ulong M2, ulong M3)> StartClasses(PikeProgram.Inst[] insts, int start)
+    {
+        const int MaxPositions = 16;
+        var classes = new List<(ulong, ulong, ulong, ulong)>();
+        var live = new HashSet<int> { start };
+        while (classes.Count < MaxPositions)
+        {
+            ulong m0 = 0, m1 = 0, m2 = 0, m3 = 0;
+            var next = new HashSet<int>();
+            var seen = new HashSet<int>();
+            var stack = new Stack<int>(live);
+            while (stack.TryPop(out var pc))
+            {
+                if (!seen.Add(pc))
+                {
+                    continue;
+                }
+
+                ref var inst = ref insts[pc];
+                switch (inst.Op)
+                {
+                    case PikeProgram.Op.Match:
+                        return classes;
+                    case PikeProgram.Op.Class:
+                        m0 |= inst.M0;
+                        m1 |= inst.M1;
+                        m2 |= inst.M2;
+                        m3 |= inst.M3;
+                        next.Add(inst.X);
+                        break;
+                    case PikeProgram.Op.Split:
+                        stack.Push(inst.X);
+                        stack.Push(inst.Y);
+                        break;
+                    default:
+                        stack.Push(inst.X);
+                        break;
+                }
+            }
+
+            classes.Add((m0, m1, m2, m3));
+            live = next;
+        }
+
+        return classes;
     }
 
     /// <summary>
@@ -326,54 +461,8 @@ internal sealed class LazyDfa
             return false;
         }
 
-        var state = _anchored[Context(text, start)];
-        var lastEnd = -1;
-        var pos = start;
-        while (pos < limit)
-        {
-            if (_skip[state] is { } progress)
-            {
-                var rel = text[pos..limit].IndexOfAny(progress);
-                if (rel < 0)
-                {
-                    pos = limit;
-                    break;
-                }
-
-                if (rel > 0)
-                {
-                    pos += rel;
-                }
-            }
-
-            var packed = _forward[(state << 8) | text[pos]];
-            if ((packed & 1) != 0)
-            {
-                lastEnd = pos;
-            }
-
-            var next = packed >>> 1;
-            if (next == 0)
-            {
-                break;
-            }
-
-            state = next;
-            pos++;
-        }
-
-        if (pos >= limit && state > 0 && _endMatch[state])
-        {
-            lastEnd = limit;
-        }
-
-        if (lastEnd < start)
-        {
-            return false;
-        }
-
-        end = lastEnd;
-        return true;
+        end = Run(text, start, limit, _anchored[Context(text, start)]);
+        return end >= start;
     }
 
     private int ReverseFlat(ReadOnlySpan<byte> text, int end)
@@ -443,20 +532,16 @@ internal sealed class LazyDfa
 
         var rows = _revRows!;
         var save = _revSave!;
-        var cls = _classOf;
         var best = save[state] ? end : -1;
-        var pos = end;
-        while (pos > 0 && state != 0)
+        for (var pos = end - 1; pos >= 0; pos--)
         {
-            var b = text[pos - 1];
-            var next = rows[state][(cls[b] << 3) + Context(text, pos - 1)];
-            if (next == 0)
+            var context = pos == 0 ? CtxStart : ContextAfter[text[pos - 1]];
+            state = rows[state][(_classOf[text[pos]] << 3) + context];
+            if (state == 0)
             {
                 break;
             }
 
-            pos--;
-            state = next;
             if (save[state])
             {
                 best = pos;
@@ -490,26 +575,12 @@ internal sealed class LazyDfa
         return (kind << 3) | ctx;
     }
 
-    private int Context(ReadOnlySpan<byte> text, int from)
-    {
-        if (_contextFree || from <= 0)
-        {
-            return _contextFree ? 0 : from == 0 ? CtxStart : 0;
-        }
+    private int Context(ReadOnlySpan<byte> text, int from) =>
+        _contextFree || from < 0 ? 0 : from == 0 ? CtxStart : ContextAfter[text[from - 1]];
 
-        var ctx = 0;
-        if (text[from - 1] == (byte)'\n')
-        {
-            ctx |= CtxNl;
-        }
-
-        if (IsWord(text[from - 1]))
-        {
-            ctx |= CtxWord;
-        }
-
-        return ctx;
-    }
+    /// <summary>What the anchors can see of the previous byte.</summary>
+    private static readonly byte[] ContextAfter =
+        [.. Enumerable.Range(0, 256).Select(static value => (byte)((value == '\n' ? CtxNl : 0) | (IsWord((byte)value) ? CtxWord : 0)))];
 
     private int ReverseStart(ReadOnlySpan<byte> text, int end)
     {
@@ -976,7 +1047,14 @@ internal sealed class LazyDfa
 
                 if (!atEnd && inst.Op == PikeProgram.Op.Class && ByteAutomaton.MaskHas(inst.M0, inst.M1, inst.M2, inst.M3, value))
                 {
-                    AddUnique(_next, inst.X);
+                    // Past the jump, so that the state after a byte that starts nothing is the initial one.
+                    var target = inst.X;
+                    while (_insts[target].Op == PikeProgram.Op.Jump)
+                    {
+                        target = _insts[target].X;
+                    }
+
+                    AddUnique(_next, target);
                 }
             }
 
@@ -1196,7 +1274,8 @@ internal sealed class LazyDfa
                 }
             }
 
-            if (self >= 192 && leaving.Count > 0 && leaving.Count <= 64)
+            if (self >= 192 && leaving.Count is > 0 and <= 64
+                && leaving.Sum(static value => ByteFrequency.PerMille(value)) <= 1000 / MinSkip)
             {
                 skips[state] = SearchValues.Create(leaving.ToArray());
             }

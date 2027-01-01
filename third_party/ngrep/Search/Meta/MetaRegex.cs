@@ -1,3 +1,5 @@
+using Ngrep.Text;
+
 namespace Ngrep.Search;
 
 /// <summary>
@@ -15,38 +17,66 @@ internal sealed class MetaRegex
     private readonly PikeProgram? _pike;
     private readonly LiteralQuery? _literals;
     private readonly bool _ignoreCase;
-    private readonly bool _lineWindow;
+    private readonly SimdLiteralScanner? _lineNeedle;
+    private readonly byte[] _lineBytes = [];
     private readonly bool _atLineStart;
     private readonly Func<ReadOnlySpan<byte>, int, int>? _findLineHit;
+    private readonly Func<ReadOnlySpan<byte>, int, int>? _findAnyHit;
 
-    private MetaRegex(ByteProgram? fast, LazyDfa? dfa, PikeProgram? pike, LiteralQuery? literals, bool ignoreCase, bool lineWindow)
+    private MetaRegex(ByteProgram? fast, LazyDfa? dfa, PikeProgram? pike, LiteralQuery? literals, byte[] required, bool ignoreCase)
     {
         _fast = fast;
-        _findLineHit = fast switch
-        {
-            ClassRunProgram { SingleByteSuffices: true } run => run.NextMember,
-            SequenceProgram { IsLineLocal: true } sequence => sequence.NextMatch,
-            _ => null,
-        };
         _dfa = dfa;
         _pike = pike;
         _literals = literals;
         _ignoreCase = ignoreCase;
-        _lineWindow = lineWindow;
+        _findLineHit = fast switch
+        {
+            ClassRunProgram { SingleByteSuffices: true } run => run.NextMember,
+            SequenceProgram { IsLineLocal: true } sequence => sequence.NextMatch,
+            ClassSequenceProgram sequence => sequence.NextMatch,
+            WordLiteralProgram { LineLocal: true } word => word.NextMatch,
+            LineStartLiteralProgram { LineLocal: true } start => start.NextMatch,
+            _ => null,
+        };
+        _findAnyHit = _findLineHit;
+        if (dfa == null || pike == null || CanCrossLine(pike))
+        {
+            return;
+        }
+
+        if (!HasAbsoluteAnchor(pike))
+        {
+            _lineNeedle = literals?.LineScanner(ignoreCase);
+            if (_lineNeedle == null && !dfa.HasWindow && required is [var rarest, ..]
+                && ByteFrequency.PerMille(rarest) <= MaxLineByteFrequency)
+            {
+                _lineBytes = required;
+            }
+        }
+
         // The first instruction after Save must be ^ on every branch. Checking
         // the parsed program also rules out escaped carets and ^foo|bar.
-        if (!lineWindow && dfa != null && pike != null)
+        var insts = pike.Instructions;
+        _atLineStart = !HasLineFilter && insts[insts[pike.AnchoredStart].X].Op == PikeProgram.Op.Bol;
+
+        // A literal at the end of the match gives the start with a short walk back, without the rest of the line.
+        if (dfa.NeverEmpty && !_atLineStart && !(_lineNeedle != null && dfa.ContextFree && literals!.HasSuffix))
         {
-            var insts = pike.Instructions;
-            var first = insts[pike.AnchoredStart].X;
-            _atLineStart = insts[first].Op == PikeProgram.Op.Bol && !CanCrossLine(pike);
+            _findLineHit = NextLineHit;
+            _findAnyHit = NextLineHitEnd;
         }
     }
+
+    /// <summary>A byte more common than this is on too many lines to choose them by it.</summary>
+    private const int MaxLineByteFrequency = 12;
+
+    private bool HasLineFilter => _lineNeedle != null || _lineBytes.Length != 0;
 
     public static MetaRegex Wrap(ByteProgram program, string pattern, bool ignoreCase)
     {
         ByteProgram? fast = program is LiteralProgram or LiteralAltProgram or ClassRunProgram or SequenceProgram or ClassBoundaryProgram
-            or LiteralGapProgram or ClassSequenceProgram
+            or LiteralGapProgram or ClassSequenceProgram or WordLiteralProgram or LineStartLiteralProgram
             ? program
             : null;
         PikeProgram? pike = null;
@@ -66,12 +96,7 @@ internal sealed class MetaRegex
         }
 
         var literals = LiteralQuery.FromPatterns([pattern], regex: true);
-        var lineWindow = dfa != null
-            && literals is { HasLinePrefilter: true }
-            && pike != null
-            && !CanCrossLine(pike)
-            && !HasAbsoluteAnchor(pike);
-        return new MetaRegex(fast, dfa, pike, literals, ignoreCase, lineWindow);
+        return new MetaRegex(fast, dfa, pike, literals, program.RequiredBytes, ignoreCase);
     }
 
     /// <summary>
@@ -93,15 +118,15 @@ internal sealed class MetaRegex
 
     public bool TryCountLines(ReadOnlySpan<byte> text, bool allowNewline, int limit, out int lines)
     {
-        if (_findLineHit != null)
-        {
-            lines = ScanMatches(text, limit, null);
-            return true;
-        }
-
         if (_atLineStart)
         {
             lines = ScanLineStarts(text, limit, null, null);
+            return true;
+        }
+
+        if (_findLineHit != null)
+        {
+            lines = ScanMatches(text, limit, null);
             return true;
         }
 
@@ -117,27 +142,21 @@ internal sealed class MetaRegex
             return true;
         }
 
-        if (_fast is ClassSequenceProgram sequence)
-        {
-            lines = sequence.CountLines(text, allowNewline, limit);
-            return true;
-        }
-
         lines = 0;
         return false;
     }
 
     public bool TryWriteRaw(ReadOnlySpan<byte> text, bool allowNewline, RawSink raw, int limit)
     {
-        if (_findLineHit != null)
-        {
-            ScanMatches(text, limit, raw);
-            return true;
-        }
-
         if (_atLineStart)
         {
             ScanLineStarts(text, limit, null, raw);
+            return true;
+        }
+
+        if (_findLineHit != null)
+        {
+            ScanMatches(text, limit, raw);
             return true;
         }
 
@@ -149,11 +168,6 @@ internal sealed class MetaRegex
         if (_fast is LiteralGapProgram gap)
         {
             return gap.TryWriteRaw(text, allowNewline, raw, limit);
-        }
-
-        if (_fast is ClassSequenceProgram sequence)
-        {
-            return sequence.TryWriteRaw(text, allowNewline, raw, limit);
         }
 
         return false;
@@ -179,11 +193,11 @@ internal sealed class MetaRegex
             return;
         }
 
-        if (_lineWindow)
+        if (HasLineFilter)
         {
-            if (!CollectFromSuffix(text, allowNewline, stopAtFirst, hits))
+            if (_lineNeedle == null || !_dfa.ContextFree || !CollectFromSuffix(text, allowNewline, stopAtFirst, hits))
             {
-                CollectLines(text, allowNewline, stopAtFirst, hits);
+                CollectLines(text, stopAtFirst, hits);
             }
 
             return;
@@ -206,7 +220,7 @@ internal sealed class MetaRegex
         var count = 0;
         while (count < limit && from < text.Length)
         {
-            var at = _findLineHit!(text, from);
+            var at = raw == null ? _findAnyHit!(text, from) : _findLineHit!(text, from);
             if (at == text.Length)
             {
                 break;
@@ -277,7 +291,8 @@ internal sealed class MetaRegex
     /// <summary>
     /// The required literal's offset is the anchor. Reverse from the end of that literal
     /// to the match start, then an anchored forward scan only covers the match. The bytes
-    /// before the match are not fed to the automaton. False when no single suffix literal is available.
+    /// before the match are not fed to the automaton. The pattern has no <c>^ $ \b</c> and no class with a
+    /// newline, so the automaton stops at the line break by itself. False when no single suffix literal is available.
     /// </summary>
     private bool CollectFromSuffix(ReadOnlySpan<byte> text, bool allowNewline, bool stopAtFirst, List<ByteMatch> hits)
     {
@@ -287,9 +302,6 @@ internal sealed class MetaRegex
             return false;
         }
 
-        // A context-free pattern in this window has no class that matches newline, so the
-        // automaton stops at the line break. Patterns with ^ $ \b still need the line span.
-        var boundLines = !allowNewline && !_dfa!.ContextFree;
         var scanFrom = 0;
         var index = 0;
         var local = LocalHits();
@@ -310,17 +322,6 @@ internal sealed class MetaRegex
 
             var limitStart = scanFrom;
             var limitEnd = text.Length;
-            if (boundLines)
-            {
-                var lineStart = LineStart(text, literal);
-                if (lineStart > limitStart)
-                {
-                    limitStart = lineStart;
-                }
-
-                limitEnd = LineEnd(text, literal);
-            }
-
             var start = _dfa!.MatchStart(text, literalEnd);
             if (start >= limitStart && start <= literal
                 && _dfa.TryAnchored(text, start, limitEnd, out var end)
@@ -338,7 +339,7 @@ internal sealed class MetaRegex
 
             // The literal is not a valid end (the pattern continues past it, or the
             // reverse start falls outside this line). Confirm the slice with the forward DFA.
-            if (!boundLines && !allowNewline)
+            if (!allowNewline)
             {
                 var lineStart = LineStart(text, literal);
                 if (lineStart > limitStart)
@@ -350,10 +351,12 @@ internal sealed class MetaRegex
             }
 
             local.Clear();
-            _dfa.Collect(text[limitStart..limitEnd], allowNewline, stopAtFirst, local);
+            // An earlier hit on this line leaves limitStart inside it, and ^ or \b has to see what comes before.
+            var sliceStart = LineStart(text, limitStart);
+            _dfa.Collect(text[sliceStart..limitEnd], allowNewline, stopAtFirst, local, limitStart - sliceStart);
             foreach (var hit in local)
             {
-                hits.Add(new ByteMatch(hit.Index + limitStart, hit.Length));
+                hits.Add(new ByteMatch(hit.Index + sliceStart, hit.Length));
                 if (stopAtFirst)
                 {
                     return true;
@@ -432,35 +435,86 @@ internal sealed class MetaRegex
         return list;
     }
 
-    private void CollectLines(ReadOnlySpan<byte> text, bool allowNewline, bool stopAtFirst, List<ByteMatch> hits)
+    private void CollectLines(ReadOnlySpan<byte> text, bool stopAtFirst, List<ByteMatch> hits)
     {
-        var starts = new List<int>();
-        if (!_literals!.CandidateLineStarts(text, _ignoreCase, starts))
+        for (var from = 0; TryNextLine(text, from, out var start, out var end); from = end + 1)
         {
-            if (!_literals.Misses(text, _ignoreCase))
+            _dfa!.Collect(text, start, end, allowNewline: false, stopAtFirst, hits);
+            if (stopAtFirst && hits.Count > 0)
             {
-                _dfa!.Collect(text, allowNewline, stopAtFirst, hits);
-            }
-
-            return;
-        }
-
-        var local = new List<ByteMatch>(4);
-        foreach (var lineStart in starts)
-        {
-            var newline = text[lineStart..].IndexOf((byte)'\n');
-            var end = newline < 0 ? text.Length : lineStart + newline;
-            local.Clear();
-            _dfa!.Collect(text[lineStart..end], allowNewline, stopAtFirst, local);
-            foreach (var hit in local)
-            {
-                hits.Add(new ByteMatch(hit.Index + lineStart, hit.Length));
-                if (stopAtFirst)
-                {
-                    return;
-                }
+                return;
             }
         }
+    }
+
+    /// <summary>Start of the first match at or after the line start <paramref name="from"/>, or the text length.</summary>
+    private int NextLineHit(ReadOnlySpan<byte> text, int from)
+    {
+        for (; TryNextLine(text, from, out var start, out var end); from = end + 1)
+        {
+            if (_dfa!.NextMatch(text, start, end, out var match, out _))
+            {
+                return match;
+            }
+        }
+
+        return text.Length;
+    }
+
+    /// <summary>Like <see cref="NextLineHit"/>, with the last byte of the match, which needs no walk back.</summary>
+    private int NextLineHitEnd(ReadOnlySpan<byte> text, int from)
+    {
+        for (; TryNextLine(text, from, out var start, out var end); from = end + 1)
+        {
+            var match = _dfa!.FirstEnd(text, start, end);
+            if (match >= 0)
+            {
+                return match - 1;
+            }
+        }
+
+        return text.Length;
+    }
+
+    /// <summary>
+    /// The next line that has the literal or the bytes every match contains, or all the rest of the text when
+    /// there is no such filter. <paramref name="from"/> is a line start.
+    /// </summary>
+    private bool TryNextLine(ReadOnlySpan<byte> text, int from, out int start, out int end)
+    {
+        start = from;
+        end = text.Length;
+        if (!HasLineFilter)
+        {
+            return from < text.Length;
+        }
+
+        while (from < text.Length)
+        {
+            var rest = text[from..];
+            var found = _lineNeedle != null ? _lineNeedle.IndexOfAny(rest) : rest.IndexOf(_lineBytes[0]);
+            if (found < 0)
+            {
+                return false;
+            }
+
+            start = from + rest[..found].LastIndexOf((byte)'\n') + 1;
+            end = LineEnd(text, from + found);
+            var complete = true;
+            for (var i = 1; i < _lineBytes.Length && complete; i++)
+            {
+                complete = text[start..end].Contains(_lineBytes[i]);
+            }
+
+            if (complete)
+            {
+                return true;
+            }
+
+            from = end + 1;
+        }
+
+        return false;
     }
 
     private static bool CanCrossLine(PikeProgram pike)

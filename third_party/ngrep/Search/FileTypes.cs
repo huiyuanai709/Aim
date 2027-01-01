@@ -66,7 +66,7 @@ internal sealed class FileTypes
         }
     }
 
-    public bool Matches(string typeName, string relativePath)
+    public bool Matches(string typeName, ReadOnlySpan<char> relativePath)
     {
         if (!_rules.TryGetValue(Normalize(typeName), out var rules))
         {
@@ -84,7 +84,7 @@ internal sealed class FileTypes
         return false;
     }
 
-    public bool MatchesAny(IReadOnlyList<string> typeNames, string relativePath)
+    public bool MatchesAny(IReadOnlyList<string> typeNames, ReadOnlySpan<char> relativePath)
     {
         foreach (var name in typeNames)
         {

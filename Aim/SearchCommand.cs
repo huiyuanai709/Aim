@@ -69,7 +69,9 @@ public sealed class SearchCommand : Command
         Ignore rules match ngrep: .gitignore, .ignore, .rgignore, git info/exclude, and the global
         excludes file. .git and .ngrep are skipped. Hidden names are skipped unless --hidden.
         Symlinks are skipped unless -L / --follow. A NUL in the first 8 KiB skips a file unless
-        --binary or -a / --text. Files over 32 MiB are skipped.
+        --binary or -a / --text. A file of any size is searched. A search that needs
+        more than one line at a time (-U, context, or a pattern with \A, \z, \Z or \G)
+        skips a file over 1 GiB, and so does a single line over 1 GiB.
 
         Search flags:
           --format text|json|ndjson|rgjson

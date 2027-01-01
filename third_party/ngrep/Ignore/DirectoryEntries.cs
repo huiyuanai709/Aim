@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.IO.Enumeration;
 using System.Runtime.InteropServices;
 using System.Text;
 
@@ -19,8 +20,8 @@ internal interface IDirentSink
 
 /// <summary>
 /// Lists one directory. On Linux, <c>d_type</c> distinguishes files, directories, and
-/// symlinks without an <c>lstat</c>. Other systems take attributes from
-/// <see cref="FileSystemInfo"/> so each name is not statted again.
+/// symlinks without an <c>lstat</c>. Other systems take the
+/// attributes that the listing returns, without a <see cref="FileSystemInfo"/> for each name.
 /// The hidden flag on each entry is the Windows or macOS hidden bit.
 /// Dot names are not reported here; the walker treats those separately.
 /// </summary>
@@ -37,36 +38,21 @@ internal static class DirectoryEntries
         return ListManaged(directory, ref sink, cancellation);
     }
 
-    private static bool ListManaged<TSink>(string directory, ref TSink sink, CancellationToken cancellation)
+    /// <summary>Windows returns the attributes with each name, so an entry costs its name and nothing else.</summary>
+    internal static bool ListManaged<TSink>(string directory, ref TSink sink, CancellationToken cancellation)
         where TSink : IDirentSink
     {
         try
         {
-            // AttributesToSkip = 0 keeps hidden entries visible. The walker decides
-            // whether --hidden is set. Skipping them here would make that flag a no-op.
-            var options = new EnumerationOptions
-            {
-                AttributesToSkip = 0,
-                IgnoreInaccessible = true,
-                RecurseSubdirectories = false,
-                ReturnSpecialDirectories = false,
-            };
             cancellation.ThrowIfCancellationRequested();
-            foreach (var info in new DirectoryInfo(directory).EnumerateFileSystemInfos("*", options))
+            var entries = new FileSystemEnumerable<(string Name, FileAttributes Attributes)>(
+                directory,
+                static (ref FileSystemEntry entry) => (entry.FileName.ToString(), entry.Attributes),
+                Options);
+            foreach (var (name, attributes) in entries)
             {
                 cancellation.ThrowIfCancellationRequested();
-                FileAttributes attributes;
-                try
-                {
-                    attributes = info.Attributes;
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                {
-                    continue;
-                }
-
-                var hidden = (attributes & FileAttributes.Hidden) != 0;
-                sink.OnEntry(info.Name, KindOf(attributes), hidden);
+                sink.OnEntry(name, KindOf(attributes), (attributes & FileAttributes.Hidden) != 0);
             }
 
             return true;
@@ -76,6 +62,16 @@ internal static class DirectoryEntries
             return false;
         }
     }
+
+    // AttributesToSkip = 0 keeps hidden entries visible. The walker decides
+    // whether --hidden is set. Skipping them here would make that flag a no-op.
+    private static readonly EnumerationOptions Options = new()
+    {
+        AttributesToSkip = 0,
+        IgnoreInaccessible = true,
+        RecurseSubdirectories = false,
+        ReturnSpecialDirectories = false,
+    };
 
     private static DirentKind KindOf(FileAttributes attributes)
     {

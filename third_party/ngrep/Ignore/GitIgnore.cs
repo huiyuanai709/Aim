@@ -12,12 +12,14 @@ namespace Ngrep.Ignore;
 internal sealed class IgnoreRuleSet
 {
     private readonly IgnoreRule[] _rules;
-    private readonly bool _hasNegation;
+    private readonly RuleIndex _files;
+    private readonly RuleIndex _directories;
 
-    private IgnoreRuleSet(IgnoreRule[] rules, bool hasNegation)
+    private IgnoreRuleSet(IgnoreRule[] rules)
     {
         _rules = rules;
-        _hasNegation = hasNegation;
+        _files = new RuleIndex(rules, directories: false);
+        _directories = new RuleIndex(rules, directories: true);
     }
 
     public int Count => _rules.Length;
@@ -31,69 +33,94 @@ internal sealed class IgnoreRuleSet
             normalized = normalized[1..];
         }
 
-        var hasNegation = false;
         foreach (var raw in normalized.Split('\n'))
         {
-            if (IgnoreRule.TryParse(raw) is not { } rule)
+            if (IgnoreRule.TryParse(raw) is { } rule)
             {
-                continue;
+                rules.Add(rule);
             }
-
-            if (rule.Negation)
-            {
-                hasNegation = true;
-            }
-
-            rules.Add(rule);
         }
 
-        return new IgnoreRuleSet(rules.ToArray(), hasNegation);
+        return new IgnoreRuleSet(rules.ToArray());
     }
 
     public bool TryDecide(ReadOnlySpan<char> localPath, bool isDirectory, out bool ignored)
     {
-        if (!_hasNegation)
+        var last = (isDirectory ? _directories : _files).LastMatch(_rules, localPath, isDirectory);
+        ignored = last >= 0 && !_rules[last].Negation;
+        return last >= 0;
+    }
+
+    /// <summary>
+    /// Finds the last matching rule without testing every rule. Most ignore lines are a fixed name
+    /// or <c>*.ext</c>; those are hashed to the position of their last occurrence. The remaining
+    /// rules are tried from the end, and only while they could still override the hashed answer.
+    /// </summary>
+    private sealed class RuleIndex
+    {
+        private readonly Dictionary<string, int> _names = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, int> _extensions = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, int>.AlternateLookup<ReadOnlySpan<char>> _nameLookup;
+        private readonly Dictionary<string, int>.AlternateLookup<ReadOnlySpan<char>> _extensionLookup;
+        private readonly int[] _rest;
+
+        public RuleIndex(IgnoreRule[] rules, bool directories)
         {
-            foreach (var rule in _rules)
+            var rest = new List<int>();
+            for (var i = 0; i < rules.Length; i++)
             {
-                if (rule.DirectoryOnly && !isDirectory)
+                if (rules[i].DirectoryOnly && !directories)
                 {
                     continue;
                 }
 
-                if (!rule.Matches(localPath, isDirectory))
+                if (rules[i].ExactName is { } name)
                 {
-                    continue;
+                    _names[name] = i;
                 }
-
-                ignored = true;
-                return true;
+                else if (rules[i].Extension is { } extension)
+                {
+                    _extensions[extension] = i;
+                }
+                else
+                {
+                    rest.Add(i);
+                }
             }
 
-            ignored = false;
-            return false;
+            _rest = rest.ToArray();
+            _nameLookup = _names.GetAlternateLookup<ReadOnlySpan<char>>();
+            _extensionLookup = _extensions.GetAlternateLookup<ReadOnlySpan<char>>();
         }
 
-        var any = false;
-        var state = false;
-        foreach (var rule in _rules)
+        public int LastMatch(IgnoreRule[] rules, ReadOnlySpan<char> path, bool isDirectory)
         {
-            if (rule.DirectoryOnly && !isDirectory)
+            var name = path[(path.LastIndexOf('/') + 1)..];
+            var best = -1;
+            if (_names.Count > 0 && _nameLookup.TryGetValue(name, out var named))
             {
-                continue;
+                best = named;
             }
 
-            if (!rule.Matches(localPath, isDirectory))
+            if (_extensions.Count > 0)
             {
-                continue;
+                var dot = name.LastIndexOf('.');
+                if (dot >= 0 && _extensionLookup.TryGetValue(name[dot..], out var extension) && extension > best)
+                {
+                    best = extension;
+                }
             }
 
-            any = true;
-            state = !rule.Negation;
+            for (var i = _rest.Length - 1; i >= 0 && _rest[i] > best; i--)
+            {
+                if (rules[_rest[i]].Matches(path, isDirectory))
+                {
+                    return _rest[i];
+                }
+            }
+
+            return best;
         }
-
-        ignored = state;
-        return any;
     }
 }
 
@@ -119,6 +146,10 @@ internal sealed class IgnoreRule
     public bool Negation { get; }
 
     public bool DirectoryOnly { get; }
+
+    internal string? ExactName => _ignoreCase ? null : _glob?.ExactName;
+
+    internal string? Extension => _ignoreCase ? null : _glob?.Extension;
 
     public static IgnoreRule? TryParse(string rawLine) => TryParse(rawLine, ignoreCase: false);
 
@@ -408,7 +439,7 @@ internal sealed class IgnoreStack
     private readonly Frame[] _frames;
     private readonly string? _scopeRoot;
     private readonly string? _cwd;
-    private readonly bool _hasIgnoreFile;
+    private readonly int _sources;
 
     private IgnoreStack(Frame[] frames, string? scopeRoot, string? cwd)
     {
@@ -417,11 +448,7 @@ internal sealed class IgnoreStack
         _cwd = cwd;
         foreach (var frame in frames)
         {
-            if (frame.Source == IgnoreSource.IgnoreFile)
-            {
-                _hasIgnoreFile = true;
-                break;
-            }
+            _sources |= 1 << (int)frame.Source;
         }
     }
 
@@ -490,15 +517,15 @@ internal sealed class IgnoreStack
 
         for (var source = (int)IgnoreSource.RgIgnore; source >= (int)IgnoreSource.IgnoreFile; source--)
         {
+            if ((_sources & (1 << source)) == 0)
+            {
+                continue;
+            }
+
             var path = relativePath;
             string? mapped = null;
             if (source == (int)IgnoreSource.IgnoreFile)
             {
-                if (!_hasIgnoreFile)
-                {
-                    continue;
-                }
-
                 if (_cwd != null)
                 {
                     mapped = ToCwdRelative(relativePath);
@@ -511,10 +538,10 @@ internal sealed class IgnoreStack
                 }
             }
 
-            var matched = false;
-            var ignored = false;
-            foreach (var frame in _frames)
+            // Within a source a later frame overrides an earlier one, so the first answer from the end stands.
+            for (var i = _frames.Length - 1; i >= 0; i--)
             {
+                ref readonly var frame = ref _frames[i];
                 if ((int)frame.Source != source)
                 {
                     continue;
@@ -525,16 +552,10 @@ internal sealed class IgnoreStack
                     continue;
                 }
 
-                if (frame.Rules.TryDecide(local, isDirectory, out var decision))
+                if (frame.Rules.TryDecide(local, isDirectory, out var ignored))
                 {
-                    matched = true;
-                    ignored = decision;
+                    return ignored;
                 }
-            }
-
-            if (matched)
-            {
-                return ignored;
             }
         }
 

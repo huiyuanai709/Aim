@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using Ngrep.Ignore;
 
 namespace Ngrep.Search;
@@ -71,13 +70,10 @@ internal static class FileList
         {
             cancellation.ThrowIfCancellationRequested();
             var dir = stack.Pop();
-            TreeWalker.Collect(dir, options, stats, files, children, cancellation);
+            TreeWalker.Collect(dir, options, stats, files, children, cancellation, filter: filter);
             foreach (var file in files)
             {
-                if (filter.Accepts(file.RelativePath))
-                {
-                    results.Add(file.RelativePath);
-                }
+                results.Add(file.RelativePath);
             }
 
             for (var i = children.Count - 1; i >= 0; i--)
@@ -105,128 +101,74 @@ internal static class FileList
         var rootNode = new ListedDir();
         var files = new List<WalkedFile>(32);
         var children = new List<WalkDir>(8);
-        TreeWalker.Collect(root, options, stats, files, children, cancellation);
-        Accept(rootNode, files, filter);
+        TreeWalker.Collect(root, options, stats, files, children, cancellation, filter: filter);
+        Accept(rootNode, files);
         if (children.Count == 0)
         {
             return rootNode.Files;
         }
 
-        var childNodes = new ListedDir[children.Count];
-        using var queue = new DirQueue();
-        using var registration = cancellation.UnsafeRegister(static state => ((DirQueue)state!).Stop(), queue);
-        for (var i = 0; i < children.Count; i++)
-        {
-            var node = new ListedDir();
-            childNodes[i] = node;
-            if (!queue.Push(new DirWork(children[i], node)))
-            {
-                queue.Stop();
-                cancellation.ThrowIfCancellationRequested();
-                throw queue.Failure ?? new InvalidOperationException("Directory walk stopped before it started.");
-            }
-        }
-
-        rootNode.Children = childNodes;
-        var extra = workers - 1;
-        var tasks = new Task[extra];
-        for (var i = 0; i < extra; i++)
-        {
-            tasks[i] = Task.Run(Drain);
-        }
-
-        try
-        {
-            Drain();
-        }
-        finally
-        {
-            try
-            {
-                Task.WaitAll(tasks);
-            }
-            catch (AggregateException ex)
-            {
-                queue.Fail(ex.InnerException ?? ex);
-            }
-        }
-
-        if (queue.Failure != null)
-        {
-            throw queue.Failure;
-        }
-
+        WorkQueue<DirWork> queue = null!;
+        queue = new WorkQueue<DirWork>(workers, Worker);
+        using var registration = cancellation.UnsafeRegister(static state => ((WorkQueue<DirWork>)state!).Stop(), queue);
+        PushChildren(0, rootNode, children);
+        queue.Run();
         cancellation.ThrowIfCancellationRequested();
         var results = new List<string>(rootNode.Files.Count);
         Append(rootNode, results);
         return results;
 
-        void Drain()
+        void PushChildren(int worker, ListedDir node, List<WalkDir> dirs)
+        {
+            var nodes = new ListedDir[dirs.Count];
+            for (var i = 0; i < nodes.Length; i++)
+            {
+                nodes[i] = new ListedDir();
+            }
+
+            node.Children = nodes;
+            for (var i = 0; i < nodes.Length; i++)
+            {
+                queue.Push(worker, new DirWork(dirs[i], nodes[i]));
+            }
+        }
+
+        void Worker(int worker)
         {
             var localFiles = new List<WalkedFile>(32);
             var localChildren = new List<WalkDir>(8);
-            try
+            while (queue.Take(worker, out var work))
             {
-                while (queue.Take(out var work))
+                try
                 {
-                    try
+                    TreeWalker.Collect(work.Dir, options, stats, localFiles, localChildren, cancellation, filter: filter);
+                    Accept(work.Node, localFiles);
+                    if (localChildren.Count > 0)
                     {
-                        if (queue.Halted || cancellation.IsCancellationRequested)
-                        {
-                            queue.Stop();
-                            continue;
-                        }
-
-                        TreeWalker.Collect(work.Dir, options, stats, localFiles, localChildren, cancellation);
-                        Accept(work.Node, localFiles, filter);
-                        if (localChildren.Count == 0)
-                        {
-                            continue;
-                        }
-
-                        var kids = new ListedDir[localChildren.Count];
-                        for (var i = 0; i < localChildren.Count; i++)
-                        {
-                            var child = new ListedDir();
-                            kids[i] = child;
-                            if (!queue.Push(new DirWork(localChildren[i], child)))
-                            {
-                                queue.Stop();
-                                break;
-                            }
-                        }
-
-                        work.Node.Children = kids;
-                    }
-                    catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
-                    {
-                        queue.Stop();
-                    }
-                    catch (Exception ex)
-                    {
-                        queue.Fail(ex);
-                    }
-                    finally
-                    {
-                        queue.FinishedOne();
+                        PushChildren(worker, work.Node, localChildren);
                     }
                 }
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                queue.Fail(ex);
+                catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+                {
+                    queue.Stop();
+                }
+                catch (Exception ex)
+                {
+                    queue.Fail(ex);
+                }
+                finally
+                {
+                    queue.Finish();
+                }
             }
         }
     }
 
-    private static void Accept(ListedDir node, List<WalkedFile> files, PathFilter filter)
+    private static void Accept(ListedDir node, List<WalkedFile> files)
     {
         foreach (var file in files)
         {
-            if (filter.Accepts(file.RelativePath))
-            {
-                node.Files.Add(file.RelativePath);
-            }
+            node.Files.Add(file.RelativePath);
         }
     }
 
@@ -254,89 +196,4 @@ internal static class FileList
     }
 
     private readonly record struct DirWork(WalkDir Dir, ListedDir Node);
-
-    /// <summary>
-    /// Directories share one queue. <see cref="FinishedOne"/> completes it when the last
-    /// pushed directory has been listed, which unblocks every worker.
-    /// </summary>
-    private sealed class DirQueue : IDisposable
-    {
-        private readonly BlockingCollection<DirWork> _items = new(new ConcurrentQueue<DirWork>());
-        private int _pending;
-        private int _halt;
-        private int _completed;
-        private Exception? _failure;
-
-        public bool Halted => Volatile.Read(ref _halt) != 0;
-
-        public Exception? Failure => Volatile.Read(ref _failure);
-
-        public bool Push(DirWork work)
-        {
-            if (Volatile.Read(ref _halt) != 0 || Volatile.Read(ref _completed) != 0)
-            {
-                return false;
-            }
-
-            Interlocked.Increment(ref _pending);
-            try
-            {
-                _items.Add(work);
-                return true;
-            }
-            catch (InvalidOperationException)
-            {
-                if (Interlocked.Decrement(ref _pending) == 0)
-                {
-                    Complete();
-                }
-
-                return false;
-            }
-        }
-
-        public bool Take(out DirWork work)
-        {
-            try
-            {
-                work = _items.Take();
-                return true;
-            }
-            catch (InvalidOperationException)
-            {
-                work = default;
-                return false;
-            }
-        }
-
-        public void FinishedOne()
-        {
-            if (Interlocked.Decrement(ref _pending) == 0)
-            {
-                Complete();
-            }
-        }
-
-        public void Stop()
-        {
-            Volatile.Write(ref _halt, 1);
-            Complete();
-        }
-
-        public void Fail(Exception ex)
-        {
-            Interlocked.CompareExchange(ref _failure, ex, null);
-            Stop();
-        }
-
-        public void Dispose() => _items.Dispose();
-
-        private void Complete()
-        {
-            if (Interlocked.Exchange(ref _completed, 1) == 0)
-            {
-                _items.CompleteAdding();
-            }
-        }
-    }
 }
