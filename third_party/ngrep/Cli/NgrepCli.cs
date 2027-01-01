@@ -208,11 +208,11 @@ internal static class NgrepCli
         };
         var binary = new Option<bool>("--binary")
         {
-            Description = "Search files with a NUL byte in the first 8 KiB and print matching lines. Those files are skipped otherwise. Ripgrep's --binary prints \"binary file matches\" instead of the line; this flag prints the line. -a/--text is the same search. Files over 32 MiB stay skipped.",
+            Description = "Search files with a NUL byte in the first 8 KiB and print matching lines. Those files are skipped otherwise. Ripgrep's --binary prints \"binary file matches\" instead of the line; this flag prints the line. -a/--text is the same search.",
         };
         var text = new Option<bool>("--text", "-a")
         {
-            Description = "Search binary files as if they were text and print matching lines, like ripgrep -a/--text. A NUL in the first 8 KiB does not skip the file. Stdin is included. --binary is the same search. Files over 32 MiB stay skipped.",
+            Description = "Search binary files as if they were text and print matching lines, like ripgrep -a/--text. A NUL in the first 8 KiB does not skip the file. Stdin is included. --binary is the same search.",
         };
         var threads = new Option<int>("-j", "--threads")
         {
@@ -220,7 +220,7 @@ internal static class NgrepCli
         };
         var listFiles = new Option<bool>("--files")
         {
-            Description = "List files that would be searched, one relative path per line, and do not search. No pattern. Respects ignore files, hidden names, globs, and types. Exit 0 if any path is listed, 1 if none, and 2 on error. Does not read file contents, so binary files and files over 32 MiB are listed. --format is ignored. -0 / --null prints each path followed by NUL. -q prints nothing and keeps that exit code.",
+            Description = "List files that would be searched, one relative path per line, and do not search. No pattern. Respects ignore files, hidden names, globs, and types. Exit 0 if any path is listed, 1 if none, and 2 on error. Does not read file contents, so binary files are listed. --format is ignored. -0 / --null prints each path followed by NUL. -q prints nothing and keeps that exit code.",
         };
         var filesWith = new Option<bool>("--files-with-matches", "-l")
         {
@@ -290,7 +290,7 @@ internal static class NgrepCli
         };
         var multiline = new Option<bool>("--multiline", "-U")
         {
-            Description = "Let a regex match span lines. ^ and $ are line anchors either way. '.' does not match a newline unless --multiline-dotall. The default engine is non-backtracking. -P selects the backtracking interpreter. No RegexOptions.Compiled.",
+            Description = "Let a regex match span lines. Without it, no class such as \\s or [^a] matches a newline. ^ and $ are line anchors either way. '.' does not match a newline unless --multiline-dotall. The default engine is non-backtracking. -P selects the backtracking interpreter. No RegexOptions.Compiled.",
         };
         var multilineDotAll = new Option<bool>("--multiline-dotall")
         {
@@ -628,14 +628,15 @@ internal static class NgrepCli
         // Plain text with no color is printed straight from the file bytes: the line body is
         // already the UTF-8 the writer would encode. The plan checks whether multiple
         // patterns can share a single, ordered literal scan. Inverted text uses that same
-        // writer for a line-local literal; anything else (context, -x, -w, color, a
-        // pattern the byte scanner cannot prove) stays on the decoded path.
-        var rawTextLines = oneRowPerLine
+        // writer for a line-local literal; anything else (-x, color, --replace, a pattern
+        // the byte scanner cannot prove) stays on the decoded path.
+        var rawTextLines = parsedFormat == OutputFormat.Text
+            && report == ReportMode.Matches
+            && replacer == null
             && !colorOn
             && !result.GetValue(lineRegexp)
             && patterns[0].Length > 0
-            && beforeCount == 0
-            && afterCount == 0
+            && (oneRowPerLine || (beforeCount == 0 && afterCount == 0))
             && !wantStats;
 
         SearchPresentation Present(bool heading) => new(
@@ -672,6 +673,7 @@ internal static class NgrepCli
             {
                 Batch = stream.File,
                 WriteRaw = rawTextLines && !autoHeading ? stream.WriteRawFile : null,
+                OutputLock = stream.OutputLock,
                 SerializeBatch = false,
                 BeginConcurrent = stream.EnableConcurrentEmit,
             };
@@ -747,6 +749,7 @@ internal static class NgrepCli
                     NeedMatchText = needMatchText,
                     OneRowPerLine = oneRowPerLine,
                     RawTextLines = rawTextLines && !autoHeading,
+                    RawMatchText = result.GetValue(onlyMatching),
                     // A miss has nothing to print except when auto-heading counts examined
                     // files, or the report is the list of files that did not match.
                     EmitEmptyFiles = autoHeading || report == ReportMode.FilesWithoutMatch,

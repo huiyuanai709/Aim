@@ -34,7 +34,7 @@ internal sealed class PathFilter
             typeNots as string[] ?? typeNots.ToArray());
     }
 
-    public bool Accepts(string relativePath)
+    public bool Accepts(ReadOnlySpan<char> relativePath)
     {
         if (!_globs.Accepts(relativePath))
         {

@@ -176,32 +176,34 @@ internal static class TextLayout
         byte[]? path,
         int? line,
         int? column,
-        bool nullPath)
+        bool nullPath,
+        bool context = false)
     {
         // Reserve the maximum decimal field widths, then format directly into
         // the destination. The UTF-8 path is encoded once per file by the caller.
         var newline = Environment.NewLine;
+        var separator = context ? (byte)'-' : (byte)':';
         var span = sink.GetSpan(body.Length + (path?.Length ?? 0) + 1 + 2 * 12 + newline.Length);
         var n = 0;
         if (path != null)
         {
             path.CopyTo(span);
             n += path.Length;
-            span[n++] = nullPath ? (byte)0 : (byte)':';
+            span[n++] = nullPath ? (byte)0 : separator;
         }
 
         if (line is int lineValue)
         {
             lineValue.TryFormat(span[n..], out var written, provider: CultureInfo.InvariantCulture);
             n += written;
-            span[n++] = (byte)':';
+            span[n++] = separator;
         }
 
         if (column is int columnValue)
         {
             columnValue.TryFormat(span[n..], out var written, provider: CultureInfo.InvariantCulture);
             n += written;
-            span[n++] = (byte)':';
+            span[n++] = separator;
         }
 
         body.CopyTo(span[n..]);

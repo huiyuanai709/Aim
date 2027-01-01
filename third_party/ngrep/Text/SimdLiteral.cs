@@ -20,189 +20,63 @@ internal enum SimdIsa
 }
 
 /// <summary>
-/// Multi-literal byte search. One needle uses a memmem-style compare of the
-/// first, rarest interior, and last bytes. Two needles of length at least two
-/// compare those leading bytes in SIMD and confirm the survivors. Larger sets
-/// use a Teddy nibble fingerprint (a bit per pattern, confirmed exactly).
-/// A SIMD compare nominates alignments; an exact compare accepts them.
+/// Multi-literal byte search. One needle compares its two rarest bytes at their offsets, four vectors at a
+/// time. More needles use a Teddy nibble fingerprint of their first one to three bytes, with the needles in
+/// eight buckets. Either way SIMD nominates positions and an exact compare accepts them. Case folding costs
+/// one OR for a single needle and nothing for several, where both cases are in the tables.
 /// </summary>
-internal sealed partial class SimdLiteralScanner
+internal sealed class SimdLiteralScanner
 {
+    private const int Buckets = 8;
+    private const int NotRun = -2;
+
     private readonly byte[][] _needles;
     private readonly bool _ignoreCase;
     private readonly bool _empty;
     private readonly int _minLength;
+    private readonly bool[] _starts = new bool[256];
+
     private readonly byte[]? _one;
-    private readonly byte _first;
-    private readonly byte _firstAlt;
-    private readonly byte _last;
-    private readonly byte _lastAlt;
-    private readonly bool _firstFold;
-    private readonly bool _lastFold;
-    private readonly int[] _offs;
-    private readonly int[] _ids;
-    private readonly byte[] _probes;
-    private readonly Vector128<byte>[] _k128;
-    private readonly Vector256<byte>[] _k256;
-    private readonly Vector512<byte>[] _k512;
-    private readonly bool _useRare;
     private readonly int _rareAt;
-    private readonly byte _rare;
-    private readonly byte _rareAlt;
-    private readonly bool _rareFold;
-    private readonly bool _covered;
-    private readonly int _filterAt;
-    private readonly byte _filter;
-    private readonly byte _filterAlt;
-    private readonly bool _filterFold;
+    private readonly int _nextAt;
 
-    /// <summary>
-    /// The filter byte is common enough that a second probe rejects more than it costs.
-    /// Rare filters stay on one compare so a miss does not pay for a byte that almost never hits.
-    /// </summary>
-    private readonly bool _dense;
-
-    private readonly bool _two;
-    private readonly TeddyTables? _teddy;
+    private readonly int _fingerprint;
+    private readonly Vector128<byte>[] _low = [];
+    private readonly Vector128<byte>[] _high = [];
+    private readonly byte[][][] _buckets = [];
 
     private SimdLiteralScanner(byte[][] needles, bool ignoreCase)
     {
         _ignoreCase = ignoreCase;
         _needles = needles;
-        _one = null;
-        _two = false;
-        _empty = false;
-        foreach (var needle in needles)
-        {
-            if (needle.Length == 0)
-            {
-                _empty = true;
-                break;
-            }
-        }
-
+        _empty = Array.Exists(needles, static needle => needle.Length == 0);
         if (_empty || needles.Length == 0)
         {
-            _minLength = 0;
-            _offs = [];
-            _ids = [];
-            _probes = [];
-            _k128 = [];
-            _k256 = [];
-            _k512 = [];
-            _dense = false;
             return;
         }
 
         _minLength = needles.Min(static needle => needle.Length);
-        if (needles.Length == 1 && needles[0].Length >= 2)
+        foreach (var needle in needles)
         {
-            _one = needles[0];
-            _first = _one[0];
-            _last = _one[^1];
-            _firstFold = IsAsciiLetter(_first);
-            _lastFold = IsAsciiLetter(_last);
-            _firstAlt = (byte)(_first ^ 0x20);
-            _lastAlt = (byte)(_last ^ 0x20);
-            _rareAt = PickRare(_one);
-            _useRare = _rareAt > 0 && _rareAt < _one.Length - 1;
-            if (_useRare)
+            _starts[needle[0]] = true;
+            if (ignoreCase && char.IsAsciiLetter((char)needle[0]))
             {
-                _rare = _one[_rareAt];
-                _rareFold = IsAsciiLetter(_rare);
-                _rareAlt = (byte)(_rare ^ 0x20);
-            }
-
-            // Length 2 is fully covered by the end bytes. Length 3 with the middle byte is too.
-            _covered = _one.Length <= 2 || (_useRare && _one.Length == 3);
-            _filterAt = 0;
-            _filter = _first;
-            _filterAlt = _firstAlt;
-            _filterFold = _firstFold;
-            var best = Rank(_first);
-            if (_useRare)
-            {
-                var rareRank = Rank(_rare);
-                if (rareRank < best)
-                {
-                    best = rareRank;
-                    _filterAt = _rareAt;
-                    _filter = _rare;
-                    _filterAlt = _rareAlt;
-                    _filterFold = _rareFold;
-                }
-            }
-
-            if (Rank(_last) < best)
-            {
-                _filterAt = _one.Length - 1;
-                _filter = _last;
-                _filterAlt = _lastAlt;
-                _filterFold = _lastFold;
+                _starts[needle[0] ^ 0x20] = true;
             }
         }
 
-        if (_one != null)
+        if (needles.Length == 1)
         {
-            // The single-pattern paths never consult the multi-pattern tables.
-            _dense = Rank(_filter) >= 12;
-            _offs = [];
-            _ids = [];
-            _probes = [];
-            _k128 = [];
-            _k256 = [];
-            _k512 = [];
+            _one = needles[0];
+            _rareAt = PickRare(_one, except: -1);
+            _nextAt = _one.Length == 1 ? _rareAt : PickRare(_one, except: _rareAt);
             return;
         }
 
-        var lists = new List<int>[256];
-        for (var n = 0; n < needles.Length; n++)
-        {
-            AddStart(lists, needles[n][0], n);
-            if (ignoreCase && IsAsciiLetter(needles[n][0]))
-            {
-                AddStart(lists, (byte)(needles[n][0] ^ 0x20), n);
-            }
-        }
-
-        var ids = new List<int>();
-        _offs = new int[257];
-        var probes = new List<byte>();
-        for (var b = 0; b < 256; b++)
-        {
-            _offs[b] = ids.Count;
-            var list = lists[b];
-            if (list == null)
-            {
-                continue;
-            }
-
-            probes.Add((byte)b);
-            ids.AddRange(list);
-        }
-
-        _offs[256] = ids.Count;
-        _ids = ids.ToArray();
-        _probes = probes.ToArray();
-        // Two literals confirm from plain compares. Teddy's fingerprint is for
-        // larger sets, where a shuffle tests more patterns than a compare per needle.
-        _two = needles.Length == 2 && _minLength >= 2;
-        if (!_two && needles.Length >= 2 && _minLength >= 2)
-        {
-            _teddy = TeddyTables.Build(needles, ignoreCase);
-        }
-
-        _dense = false;
-
-        _k128 = new Vector128<byte>[_probes.Length];
-        _k256 = new Vector256<byte>[_probes.Length];
-        _k512 = new Vector512<byte>[_probes.Length];
-        for (var i = 0; i < _probes.Length; i++)
-        {
-            _k128[i] = Vector128.Create(_probes[i]);
-            _k256[i] = Vector256.Create(_probes[i]);
-            _k512[i] = Vector512.Create(_probes[i]);
-        }
+        _fingerprint = Math.Min(3, _minLength);
+        _low = new Vector128<byte>[_fingerprint];
+        _high = new Vector128<byte>[_fingerprint];
+        _buckets = BuildBuckets();
     }
 
     public static SimdIsa Active =>
@@ -225,8 +99,7 @@ internal sealed partial class SimdLiteralScanner
         var copy = new byte[needles.Count][];
         for (var i = 0; i < needles.Count; i++)
         {
-            var needle = needles[i] ?? throw new ArgumentNullException(nameof(needles));
-            copy[i] = needle;
+            copy[i] = needles[i] ?? throw new ArgumentNullException(nameof(needles));
         }
 
         return new SimdLiteralScanner(copy, ignoreCase);
@@ -238,18 +111,10 @@ internal sealed partial class SimdLiteralScanner
     public bool IsLineLocal => !_empty && _needles.Length != 0
         && Array.TrueForAll(_needles, static needle => needle.AsSpan().IndexOfAny((byte)'\n', (byte)'\r') < 0);
 
-    public int IndexOfAny(ReadOnlySpan<byte> haystack)
-    {
-        // Span.IndexOf specializes the common single, case-sensitive needle, including
-        // the single-byte case. Keep the explicit ISA overload for dispatch tests.
-        if (!_ignoreCase && _needles.Length == 1)
-        {
-            var needle = _needles[0];
-            return needle.Length == 1 ? haystack.IndexOf(needle[0]) : haystack.IndexOf(needle);
-        }
+    public bool ContainsAny(ReadOnlySpan<byte> haystack) => IndexOfAny(haystack) >= 0;
 
-        return IndexOfAny(haystack, Active);
-    }
+    public int IndexOfAny(ReadOnlySpan<byte> haystack) =>
+        !_ignoreCase && _one is [var single] ? haystack.IndexOf(single) : IndexOfAny(haystack, Active);
 
     public int IndexOfAny(ReadOnlySpan<byte> haystack, SimdIsa isa)
     {
@@ -263,453 +128,82 @@ internal sealed partial class SimdLiteralScanner
             return -1;
         }
 
-        return isa switch
+        // A haystack shorter than one vector goes to the next narrower one.
+        var found = NotRun;
+        if (isa == SimdIsa.Avx512 && Avx512BW.IsSupported)
         {
-            SimdIsa.Avx512 => ScanAvx512(haystack),
-            SimdIsa.Avx2 => ScanAvx2(haystack),
-            SimdIsa.Vector128 => Scan128(haystack),
-            _ => IndexOfAnyScalar(haystack, 0),
-        };
+            found = Scan<Wide512, Vector512<byte>>(haystack);
+        }
+
+        if (found == NotRun && isa >= SimdIsa.Avx2 && Avx2.IsSupported)
+        {
+            found = Scan<Wide256, Vector256<byte>>(haystack);
+        }
+
+        if (found == NotRun && isa >= SimdIsa.Vector128 && Vector128.IsHardwareAccelerated)
+        {
+            found = Scan<Wide128, Vector128<byte>>(haystack);
+        }
+
+        return found == NotRun ? IndexOfAnyScalar(haystack) : found;
     }
 
-    public bool ContainsAny(ReadOnlySpan<byte> haystack) => IndexOfAny(haystack) >= 0;
+    private int Scan<TWide, TVector>(ReadOnlySpan<byte> haystack)
+        where TWide : struct, IWide<TVector>
+        where TVector : struct =>
+        _one != null ? ScanOne<TWide, TVector>(haystack, _one) : ScanMany<TWide, TVector>(haystack);
 
-    private int ScanAvx512(ReadOnlySpan<byte> haystack)
+    private unsafe int ScanOne<TWide, TVector>(ReadOnlySpan<byte> haystack, byte[] needle)
+        where TWide : struct, IWide<TVector>
+        where TVector : struct
     {
-        if (!Avx512BW.IsSupported)
+        var width = TWide.Width;
+        var end = haystack.Length - width - Math.Max(_rareAt, _nextAt);
+        if (end < 0)
         {
-            return IndexOfAnyScalar(haystack, 0);
+            return NotRun;
         }
 
-        return _one != null ? ScanOneAvx512(haystack) : ScanManyAvx512(haystack);
-    }
-
-    private int ScanAvx2(ReadOnlySpan<byte> haystack)
-    {
-        if (!Avx2.IsSupported)
+        var rareFold = TWide.Splat(FoldBit(needle[_rareAt]));
+        var nextFold = TWide.Splat(FoldBit(needle[_nextAt]));
+        var rare = TWide.Splat((byte)(needle[_rareAt] | FoldBit(needle[_rareAt])));
+        var next = TWide.Splat((byte)(needle[_nextAt] | FoldBit(needle[_nextAt])));
+        fixed (byte* text = haystack)
         {
-            return IndexOfAnyScalar(haystack, 0);
-        }
-
-        return _one != null ? ScanOneAvx2(haystack) : ScanManyAvx2(haystack);
-    }
-
-    private int Scan128(ReadOnlySpan<byte> haystack)
-    {
-        if (Sse2.IsSupported)
-        {
-            return _one != null ? ScanOneSse2(haystack) : ScanManySse2(haystack);
-        }
-
-        if (Vector128.IsHardwareAccelerated)
-        {
-            return _one != null ? ScanOneVector128(haystack) : ScanManyVector128(haystack);
-        }
-
-        return IndexOfAnyScalar(haystack, 0);
-    }
-
-    private unsafe int ScanOneAvx512(ReadOnlySpan<byte> haystack)
-    {
-        if (!Avx512BW.IsSupported)
-        {
-            return IndexOfAnyScalar(haystack, 0);
-        }
-
-        var needle = _one!;
-        var len = needle.Length;
-        var lastVec = haystack.Length - len - 63;
-        ref var origin = ref MemoryMarshal.GetReference(haystack);
-        fixed (byte* basePtr = &origin)
-        {
-            var first = Vector512.Create(_first);
-            var firstAlt = Vector512.Create(_firstAlt);
-            var last = Vector512.Create(_last);
-            var lastAlt = Vector512.Create(_lastAlt);
-            var rare = Vector512.Create(_rare);
-            var rareAlt = Vector512.Create(_rareAlt);
-            var filter = Vector512.Create(_filter);
-            var filterAlt = Vector512.Create(_filterAlt);
-            var filterAt = _filterAt;
+            var rareText = text + _rareAt;
+            var nextText = text + _nextAt;
             var i = 0;
-            if (lastVec >= 0)
+            for (; i <= end - (3 * width); i += 4 * width)
             {
-                for (; i <= lastVec; i += 64)
-                {
-                    // One compare of the rarest probe byte. A miss skips the other loads.
-                    var primary = Avx512F.LoadVector512(basePtr + i + filterAt);
-                    var pm = Avx512BW.CompareEqual(primary, filter);
-                    if (_ignoreCase && _filterFold)
-                    {
-                        pm = Avx512F.Or(pm, Avx512BW.CompareEqual(primary, filterAlt));
-                    }
-
-                    if (pm.ExtractMostSignificantBits() == 0)
-                    {
-                        continue;
-                    }
-
-                    var head = Avx512F.LoadVector512(basePtr + i);
-                    var tail = Avx512F.LoadVector512(basePtr + i + len - 1);
-                    var hm = Avx512BW.CompareEqual(head, first);
-                    if (_ignoreCase && _firstFold)
-                    {
-                        hm = Avx512F.Or(hm, Avx512BW.CompareEqual(head, firstAlt));
-                    }
-
-                    var tm = Avx512BW.CompareEqual(tail, last);
-                    if (_ignoreCase && _lastFold)
-                    {
-                        tm = Avx512F.Or(tm, Avx512BW.CompareEqual(tail, lastAlt));
-                    }
-
-                    var mask = Avx512F.And(hm, tm);
-                    if (_useRare)
-                    {
-                        var mid = Avx512F.LoadVector512(basePtr + i + _rareAt);
-                        var rm = Avx512BW.CompareEqual(mid, rare);
-                        if (_ignoreCase && _rareFold)
-                        {
-                            rm = Avx512F.Or(rm, Avx512BW.CompareEqual(mid, rareAlt));
-                        }
-
-                        mask = Avx512F.And(mask, rm);
-                    }
-
-                    var found = ConfirmBits(haystack, i, mask.ExtractMostSignificantBits(), endsMatched: true);
-                    if (found >= 0)
-                    {
-                        return found;
-                    }
-                }
-            }
-
-            return IndexOfAnyScalar(haystack, i);
-        }
-    }
-
-    private unsafe int ScanManyAvx512(ReadOnlySpan<byte> haystack)
-    {
-        if (!Avx512BW.IsSupported)
-        {
-            return IndexOfAnyScalar(haystack, 0);
-        }
-
-        if (_two)
-        {
-            return SearchTwoAvx512(haystack);
-        }
-
-        if (_teddy != null)
-        {
-            return SearchTeddyAvx512(haystack);
-        }
-
-        var keys = _k512;
-        ref var origin = ref MemoryMarshal.GetReference(haystack);
-        fixed (byte* basePtr = &origin)
-        {
-            var i = 0;
-            var last = haystack.Length - 64;
-            if (last >= 0)
-            {
-                for (; i <= last; i += 64)
-                {
-                    var chunk = Avx512F.LoadVector512(basePtr + i);
-                    var acc = Vector512<byte>.Zero;
-                    for (var p = 0; p < keys.Length; p++)
-                    {
-                        acc = Avx512F.Or(acc, Avx512BW.CompareEqual(chunk, keys[p]));
-                    }
-
-                    var bits = acc.ExtractMostSignificantBits();
-                    if (bits == 0)
-                    {
-                        continue;
-                    }
-
-                    var found = ConfirmBits(haystack, i, bits, endsMatched: false);
-                    if (found >= 0)
-                    {
-                        return found;
-                    }
-                }
-            }
-
-            return IndexOfAnyScalar(haystack, i);
-        }
-    }
-
-    private unsafe int ScanOneAvx2(ReadOnlySpan<byte> haystack)
-    {
-        if (!Avx2.IsSupported)
-        {
-            return IndexOfAnyScalar(haystack, 0);
-        }
-
-        var needle = _one!;
-        var len = needle.Length;
-        var lastVec = haystack.Length - len - 31;
-        ref var origin = ref MemoryMarshal.GetReference(haystack);
-        fixed (byte* basePtr = &origin)
-        {
-            var first = Vector256.Create(_first);
-            var firstAlt = Vector256.Create(_firstAlt);
-            var last = Vector256.Create(_last);
-            var lastAlt = Vector256.Create(_lastAlt);
-            var rare = Vector256.Create(_rare);
-            var rareAlt = Vector256.Create(_rareAlt);
-            var filter = Vector256.Create(_filter);
-            var filterAlt = Vector256.Create(_filterAlt);
-            var filterAt = _filterAt;
-            var i = 0;
-            if (lastVec >= 0)
-            {
-                for (; i <= lastVec; i += 32)
-                {
-                    var primary = Avx.LoadVector256(basePtr + i + filterAt);
-                    var pm = Avx2.CompareEqual(primary, filter);
-                    if (_ignoreCase && _filterFold)
-                    {
-                        pm = Avx2.Or(pm, Avx2.CompareEqual(primary, filterAlt));
-                    }
-
-                    if ((uint)Avx2.MoveMask(pm) == 0)
-                    {
-                        continue;
-                    }
-
-                    var head = Avx.LoadVector256(basePtr + i);
-                    var tail = Avx.LoadVector256(basePtr + i + len - 1);
-                    var hm = Avx2.CompareEqual(head, first);
-                    if (_ignoreCase && _firstFold)
-                    {
-                        hm = Avx2.Or(hm, Avx2.CompareEqual(head, firstAlt));
-                    }
-
-                    var tm = Avx2.CompareEqual(tail, last);
-                    if (_ignoreCase && _lastFold)
-                    {
-                        tm = Avx2.Or(tm, Avx2.CompareEqual(tail, lastAlt));
-                    }
-
-                    var mask = Avx2.And(hm, tm);
-                    if (_useRare)
-                    {
-                        var mid = Avx.LoadVector256(basePtr + i + _rareAt);
-                        var rm = Avx2.CompareEqual(mid, rare);
-                        if (_ignoreCase && _rareFold)
-                        {
-                            rm = Avx2.Or(rm, Avx2.CompareEqual(mid, rareAlt));
-                        }
-
-                        mask = Avx2.And(mask, rm);
-                    }
-
-                    var found = ConfirmBits(haystack, i, (uint)Avx2.MoveMask(mask), endsMatched: true);
-                    if (found >= 0)
-                    {
-                        return found;
-                    }
-                }
-            }
-
-            return IndexOfAnyScalar(haystack, i);
-        }
-    }
-
-    private unsafe int ScanManyAvx2(ReadOnlySpan<byte> haystack)
-    {
-        if (!Avx2.IsSupported)
-        {
-            return IndexOfAnyScalar(haystack, 0);
-        }
-
-        if (_two)
-        {
-            return SearchTwoAvx2(haystack);
-        }
-
-        if (_teddy != null)
-        {
-            return SearchTeddyAvx2(haystack);
-        }
-
-        var keys = _k256;
-        ref var origin = ref MemoryMarshal.GetReference(haystack);
-        fixed (byte* basePtr = &origin)
-        {
-            var i = 0;
-            var last = haystack.Length - 32;
-            if (last >= 0)
-            {
-                for (; i <= last; i += 32)
-                {
-                    var chunk = Avx.LoadVector256(basePtr + i);
-                    var acc = Vector256<byte>.Zero;
-                    for (var p = 0; p < keys.Length; p++)
-                    {
-                        acc = Avx2.Or(acc, Avx2.CompareEqual(chunk, keys[p]));
-                    }
-
-                    var bits = (uint)Avx2.MoveMask(acc);
-                    if (bits == 0)
-                    {
-                        continue;
-                    }
-
-                    var found = ConfirmBits(haystack, i, bits, endsMatched: false);
-                    if (found >= 0)
-                    {
-                        return found;
-                    }
-                }
-            }
-
-            return IndexOfAnyScalar(haystack, i);
-        }
-    }
-
-    private unsafe int ScanOneSse2(ReadOnlySpan<byte> haystack)
-    {
-        if (!Sse2.IsSupported)
-        {
-            return IndexOfAnyScalar(haystack, 0);
-        }
-
-        var len = _one!.Length;
-        var lastVec = haystack.Length - len - 15;
-        ref var origin = ref MemoryMarshal.GetReference(haystack);
-        fixed (byte* basePtr = &origin)
-        {
-            var i = 0;
-            if (lastVec >= 0)
-            {
-                var found = _dense
-                    ? ScanOneSse2Dense(haystack, basePtr, lastVec, ref i)
-                    : ScanOneSse2Rare(haystack, basePtr, lastVec, ref i);
-                if (found >= 0)
-                {
-                    return found;
-                }
-            }
-
-            return IndexOfAnyScalar(haystack, i);
-        }
-    }
-
-    /// <summary>
-    /// One compare of the rare byte, 64 bytes at a time. A block that misses never
-    /// loads the other probe bytes. Four independent compares keep the SSE2 ports busy.
-    /// </summary>
-    private unsafe int ScanOneSse2Rare(ReadOnlySpan<byte> haystack, byte* basePtr, int lastVec, ref int i)
-    {
-        var filterAt = _filterAt;
-        var fold = _ignoreCase && _filterFold;
-        var filter = Vector128.Create(fold ? (byte)(_filter | 0x20) : _filter);
-        var bit20 = Vector128.Create((byte)0x20);
-        var unroll = lastVec - 48;
-        for (; i <= unroll; i += 64)
-        {
-            var m0 = ProbeMask128(basePtr + i + filterAt, filter, bit20, fold);
-            var m1 = ProbeMask128(basePtr + i + 16 + filterAt, filter, bit20, fold);
-            var m2 = ProbeMask128(basePtr + i + 32 + filterAt, filter, bit20, fold);
-            var m3 = ProbeMask128(basePtr + i + 48 + filterAt, filter, bit20, fold);
-            if ((m0 | m1 | m2 | m3) == 0)
-            {
-                continue;
-            }
-
-            if (m0 != 0 && ConfirmOneSse2(haystack, basePtr, i) is var h0 and >= 0)
-            {
-                return h0;
-            }
-
-            if (m1 != 0 && ConfirmOneSse2(haystack, basePtr, i + 16) is var h1 and >= 0)
-            {
-                return h1;
-            }
-
-            if (m2 != 0 && ConfirmOneSse2(haystack, basePtr, i + 32) is var h2 and >= 0)
-            {
-                return h2;
-            }
-
-            if (m3 != 0 && ConfirmOneSse2(haystack, basePtr, i + 48) is var h3 and >= 0)
-            {
-                return h3;
-            }
-        }
-
-        for (; i <= lastVec; i += 16)
-        {
-            if (ProbeMask128(basePtr + i + filterAt, filter, bit20, fold) == 0)
-            {
-                continue;
-            }
-
-            var found = ConfirmOneSse2(haystack, basePtr, i);
-            if (found >= 0)
-            {
-                return found;
-            }
-        }
-
-        return -1;
-    }
-
-    /// <summary>
-    /// Common filter bytes (letters in source). First and last are compared in the
-    /// same block so a frequent letter does not fall into the scalar confirm.
-    /// </summary>
-    private unsafe int ScanOneSse2Dense(ReadOnlySpan<byte> haystack, byte* basePtr, int lastVec, ref int i)
-    {
-        var len = _one!.Length;
-        var foldFilter = _ignoreCase && _filterFold;
-        var foldFirst = _ignoreCase && _firstFold;
-        var foldLast = _ignoreCase && _lastFold;
-        var foldRare = _ignoreCase && _rareFold;
-        var filter = Vector128.Create(foldFilter ? (byte)(_filter | 0x20) : _filter);
-        var first = Vector128.Create(foldFirst ? (byte)(_first | 0x20) : _first);
-        var last = Vector128.Create(foldLast ? (byte)(_last | 0x20) : _last);
-        var rare = Vector128.Create(foldRare ? (byte)(_rare | 0x20) : _rare);
-        var bit20 = Vector128.Create((byte)0x20);
-        var checkFirst = _filterAt != 0;
-        var checkLast = _filterAt != len - 1;
-        var checkRare = _useRare && _filterAt != _rareAt;
-        var unroll = lastVec - 48;
-        for (; i <= unroll; i += 64)
-        {
-            var hit = -1;
-            for (var block = 0; block < 64; block += 16)
-            {
-                var at = i + block;
-                var mask = DenseMask128(basePtr, at, len, filter, first, last, rare, bit20, foldFilter, foldFirst, foldLast, foldRare, checkFirst, checkLast, checkRare);
-                if (mask == 0)
+                var m0 = Pair<TWide, TVector>(rareText + i, nextText + i, rareFold, nextFold, rare, next);
+                var m1 = Pair<TWide, TVector>(rareText + i + width, nextText + i + width, rareFold, nextFold, rare, next);
+                var m2 = Pair<TWide, TVector>(rareText + i + (2 * width), nextText + i + (2 * width), rareFold, nextFold, rare, next);
+                var m3 = Pair<TWide, TVector>(rareText + i + (3 * width), nextText + i + (3 * width), rareFold, nextFold, rare, next);
+                if (TWide.Bits(TWide.Or(TWide.Or(m0, m1), TWide.Or(m2, m3))) == 0)
                 {
                     continue;
                 }
 
-                hit = ConfirmBits(haystack, at, mask, endsMatched: true);
-                if (hit >= 0)
+                var at = Confirm(haystack, needle, i, TWide.Bits(m0));
+                at = at >= 0 ? at : Confirm(haystack, needle, i + width, TWide.Bits(m1));
+                at = at >= 0 ? at : Confirm(haystack, needle, i + (2 * width), TWide.Bits(m2));
+                at = at >= 0 ? at : Confirm(haystack, needle, i + (3 * width), TWide.Bits(m3));
+                if (at >= 0)
                 {
-                    return hit;
+                    return at;
                 }
             }
-        }
 
-        for (; i <= lastVec; i += 16)
-        {
-            var mask = DenseMask128(basePtr, i, len, filter, first, last, rare, bit20, foldFilter, foldFirst, foldLast, foldRare, checkFirst, checkLast, checkRare);
-            if (mask == 0)
+            for (; i < end + width; i += width)
             {
-                continue;
-            }
-
-            var found = ConfirmBits(haystack, i, mask, endsMatched: true);
-            if (found >= 0)
-            {
-                return found;
+                // The last vector ends at the end of the text and overlaps the one before it.
+                var load = Math.Min(i, end);
+                var bits = TWide.Bits(Pair<TWide, TVector>(rareText + load, nextText + load, rareFold, nextFold, rare, next));
+                var at = Confirm(haystack, needle, load, bits >> (i - load) << (i - load));
+                if (at >= 0)
+                {
+                    return at;
+                }
             }
         }
 
@@ -717,400 +211,206 @@ internal sealed partial class SimdLiteralScanner
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static unsafe uint ProbeMask128(byte* at, Vector128<byte> filter, Vector128<byte> bit20, bool fold)
+    private static unsafe TVector Pair<TWide, TVector>(byte* rareText, byte* nextText, TVector rareFold, TVector nextFold, TVector rare, TVector next)
+        where TWide : struct, IWide<TVector>
+        where TVector : struct =>
+        TWide.And(
+            TWide.Equal(TWide.Or(TWide.Load(rareText), rareFold), rare),
+            TWide.Equal(TWide.Or(TWide.Load(nextText), nextFold), next));
+
+    private int Confirm(ReadOnlySpan<byte> haystack, byte[] needle, int origin, ulong bits)
     {
-        var chunk = Sse2.LoadVector128(at);
-        if (fold)
+        for (; bits != 0; bits &= bits - 1)
         {
-            chunk = Sse2.Or(chunk, bit20);
-        }
-
-        return (uint)Sse2.MoveMask(Sse2.CompareEqual(chunk, filter));
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private unsafe uint DenseMask128(
-        byte* basePtr,
-        int at,
-        int len,
-        Vector128<byte> filter,
-        Vector128<byte> first,
-        Vector128<byte> last,
-        Vector128<byte> rare,
-        Vector128<byte> bit20,
-        bool foldFilter,
-        bool foldFirst,
-        bool foldLast,
-        bool foldRare,
-        bool checkFirst,
-        bool checkLast,
-        bool checkRare)
-    {
-        var mask = ProbeMask128(basePtr + at + _filterAt, filter, bit20, foldFilter);
-        if (mask == 0)
-        {
-            return 0;
-        }
-
-        if (checkFirst)
-        {
-            mask &= ProbeMask128(basePtr + at, first, bit20, foldFirst);
-            if (mask == 0)
+            var at = origin + BitOperations.TrailingZeroCount(bits);
+            if (MatchesAt(haystack, at, needle))
             {
-                return 0;
+                return at;
             }
         }
 
-        if (checkLast)
+        return -1;
+    }
+
+    private unsafe int ScanMany<TWide, TVector>(ReadOnlySpan<byte> haystack)
+        where TWide : struct, IWide<TVector>
+        where TVector : struct
+    {
+        var width = TWide.Width;
+        var end = haystack.Length - width - (_fingerprint - 1);
+        if (end < 0 || !TWide.CanLookup)
         {
-            mask &= ProbeMask128(basePtr + at + len - 1, last, bit20, foldLast);
-            if (mask == 0)
+            return NotRun;
+        }
+
+        var second = _fingerprint > 1;
+        var third = _fingerprint > 2;
+        var low0 = TWide.Table(_low[0]);
+        var high0 = TWide.Table(_high[0]);
+        var low1 = second ? TWide.Table(_low[1]) : default;
+        var high1 = second ? TWide.Table(_high[1]) : default;
+        var low2 = third ? TWide.Table(_low[2]) : default;
+        var high2 = third ? TWide.Table(_high[2]) : default;
+        var nibble = TWide.Splat(0x0F);
+        fixed (byte* text = haystack)
+        {
+            for (var i = 0; i < end + width; i += width)
             {
-                return 0;
-            }
-        }
-
-        if (checkRare)
-        {
-            mask &= ProbeMask128(basePtr + at + _rareAt, rare, bit20, foldRare);
-        }
-
-        return mask;
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private unsafe int ConfirmOneSse2(ReadOnlySpan<byte> haystack, byte* basePtr, int at)
-    {
-        var len = _one!.Length;
-        var head = Sse2.LoadVector128(basePtr + at);
-        var tail = Sse2.LoadVector128(basePtr + at + len - 1);
-        var hm = CompareFold128(head, _first, _firstAlt, _ignoreCase && _firstFold);
-        var tm = CompareFold128(tail, _last, _lastAlt, _ignoreCase && _lastFold);
-        var mask = Sse2.And(hm, tm);
-        if (_useRare)
-        {
-            var mid = Sse2.LoadVector128(basePtr + at + _rareAt);
-            var rm = CompareFold128(mid, _rare, _rareAlt, _ignoreCase && _rareFold);
-            mask = Sse2.And(mask, rm);
-        }
-
-        return ConfirmBits(haystack, at, (uint)Sse2.MoveMask(mask), endsMatched: true);
-    }
-
-    /// <summary>
-    /// ASCII letter fold is one compare: <c>b | 0x20</c> maps both cases of a letter onto one byte,
-    /// and no other byte lands on that value.
-    /// </summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector128<byte> CompareFold128(Vector128<byte> chunk, byte expected, byte alt, bool fold)
-    {
-        if (!fold)
-        {
-            return Sse2.CompareEqual(chunk, Vector128.Create(expected));
-        }
-
-        _ = alt;
-        return Sse2.CompareEqual(Sse2.Or(chunk, Vector128.Create((byte)0x20)), Vector128.Create((byte)(expected | 0x20)));
-    }
-
-    private unsafe int ScanManySse2(ReadOnlySpan<byte> haystack)
-    {
-        if (!Sse2.IsSupported)
-        {
-            return IndexOfAnyScalar(haystack, 0);
-        }
-
-        if (_two)
-        {
-            return SearchTwoSse(haystack);
-        }
-
-        if (_teddy != null && Ssse3.IsSupported)
-        {
-            return SearchTeddySse(haystack);
-        }
-
-        var keys = _k128;
-        ref var origin = ref MemoryMarshal.GetReference(haystack);
-        fixed (byte* basePtr = &origin)
-        {
-            var i = 0;
-            var last = haystack.Length - 16;
-            if (last >= 0)
-            {
-                for (; i <= last; i += 16)
+                // The last vector ends at the end of the text and overlaps the one before it.
+                var load = Math.Min(i, end);
+                var found = Fingerprint<TWide, TVector>(text + load, low0, high0, nibble);
+                if (second)
                 {
-                    var chunk = Sse2.LoadVector128(basePtr + i);
-                    var acc = Vector128<byte>.Zero;
-                    for (var p = 0; p < keys.Length; p++)
-                    {
-                        acc = Sse2.Or(acc, Sse2.CompareEqual(chunk, keys[p]));
-                    }
-
-                    var bits = (uint)Sse2.MoveMask(acc);
-                    if (bits == 0)
-                    {
-                        continue;
-                    }
-
-                    var found = ConfirmBits(haystack, i, bits, endsMatched: false);
-                    if (found >= 0)
-                    {
-                        return found;
-                    }
-                }
-            }
-
-            return IndexOfAnyScalar(haystack, i);
-        }
-    }
-
-    private int ScanOneVector128(ReadOnlySpan<byte> haystack)
-    {
-        var needle = _one!;
-        var len = needle.Length;
-        var lastVec = haystack.Length - len - 15;
-        ref var origin = ref MemoryMarshal.GetReference(haystack);
-        var first = Vector128.Create(_first);
-        var firstAlt = Vector128.Create(_firstAlt);
-        var last = Vector128.Create(_last);
-        var lastAlt = Vector128.Create(_lastAlt);
-        var rare = Vector128.Create(_rare);
-        var rareAlt = Vector128.Create(_rareAlt);
-        var filter = Vector128.Create(_filter);
-        var filterAlt = Vector128.Create(_filterAlt);
-        var filterAt = _filterAt;
-        var i = 0;
-        if (lastVec >= 0)
-        {
-            for (; i <= lastVec; i += 16)
-            {
-                var primary = Vector128.LoadUnsafe(ref origin, (nuint)(i + filterAt));
-                var pm = Vector128.Equals(primary, filter);
-                if (_ignoreCase && _filterFold)
-                {
-                    pm = Vector128.BitwiseOr(pm, Vector128.Equals(primary, filterAlt));
+                    found = TWide.And(found, Fingerprint<TWide, TVector>(text + load + 1, low1, high1, nibble));
                 }
 
-                if (pm.ExtractMostSignificantBits() == 0)
+                if (third)
                 {
-                    continue;
+                    found = TWide.And(found, Fingerprint<TWide, TVector>(text + load + 2, low2, high2, nibble));
                 }
 
-                var head = Vector128.LoadUnsafe(ref origin, (nuint)i);
-                var tail = Vector128.LoadUnsafe(ref origin, (nuint)(i + len - 1));
-                var hm = Vector128.Equals(head, first);
-                if (_ignoreCase && _firstFold)
-                {
-                    hm = Vector128.BitwiseOr(hm, Vector128.Equals(head, firstAlt));
-                }
-
-                var tm = Vector128.Equals(tail, last);
-                if (_ignoreCase && _lastFold)
-                {
-                    tm = Vector128.BitwiseOr(tm, Vector128.Equals(tail, lastAlt));
-                }
-
-                var mask = Vector128.BitwiseAnd(hm, tm);
-                if (_useRare)
-                {
-                    var mid = Vector128.LoadUnsafe(ref origin, (nuint)(i + _rareAt));
-                    var rm = Vector128.Equals(mid, rare);
-                    if (_ignoreCase && _rareFold)
-                    {
-                        rm = Vector128.BitwiseOr(rm, Vector128.Equals(mid, rareAlt));
-                    }
-
-                    mask = Vector128.BitwiseAnd(mask, rm);
-                }
-
-                var found = ConfirmBits(haystack, i, mask.ExtractMostSignificantBits(), endsMatched: true);
-                if (found >= 0)
-                {
-                    return found;
-                }
-            }
-        }
-
-        return IndexOfAnyScalar(haystack, i);
-    }
-
-    private int ScanManyVector128(ReadOnlySpan<byte> haystack)
-    {
-        if (_two)
-        {
-            return SearchTwoVector128(haystack);
-        }
-
-        if (_teddy != null && Ssse3.IsSupported)
-        {
-            return SearchTeddySse(haystack);
-        }
-
-        var keys = _k128;
-        ref var origin = ref MemoryMarshal.GetReference(haystack);
-        var i = 0;
-        var last = haystack.Length - 16;
-        if (last >= 0)
-        {
-            for (; i <= last; i += 16)
-            {
-                var chunk = Vector128.LoadUnsafe(ref origin, (nuint)i);
-                var acc = Vector128<byte>.Zero;
-                for (var p = 0; p < keys.Length; p++)
-                {
-                    acc = Vector128.BitwiseOr(acc, Vector128.Equals(chunk, keys[p]));
-                }
-
-                var bits = acc.ExtractMostSignificantBits();
+                var bits = TWide.NonZeroBits(found) >> (i - load) << (i - load);
                 if (bits == 0)
                 {
                     continue;
                 }
 
-                var found = ConfirmBits(haystack, i, bits, endsMatched: false);
-                if (found >= 0)
+                var at = ConfirmBuckets<TWide, TVector>(haystack, load, bits, found);
+                if (at >= 0)
                 {
-                    return found;
+                    return at;
                 }
             }
         }
 
-        return IndexOfAnyScalar(haystack, i);
+        return -1;
     }
 
-    private int ConfirmBits(ReadOnlySpan<byte> haystack, int origin, ulong bits, bool endsMatched)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static unsafe TVector Fingerprint<TWide, TVector>(byte* text, TVector low, TVector high, TVector nibble)
+        where TWide : struct, IWide<TVector>
+        where TVector : struct
     {
-        while (bits != 0)
+        var chunk = TWide.Load(text);
+        return TWide.And(TWide.Lookup(low, TWide.And(chunk, nibble)), TWide.Lookup(high, TWide.And(TWide.ShiftRight4(chunk), nibble)));
+    }
+
+    private unsafe int ConfirmBuckets<TWide, TVector>(ReadOnlySpan<byte> haystack, int origin, ulong bits, TVector found)
+        where TWide : struct, IWide<TVector>
+        where TVector : struct
+    {
+        var masks = stackalloc byte[64];
+        TWide.Store(found, masks);
+        for (; bits != 0; bits &= bits - 1)
         {
             var bit = BitOperations.TrailingZeroCount(bits);
-            var pos = origin + bit;
-            if (endsMatched)
+            for (var mask = (uint)masks[bit]; mask != 0; mask &= mask - 1)
             {
-                if (_covered || MatchesAt(haystack, pos, _one!))
+                foreach (var needle in _buckets[BitOperations.TrailingZeroCount(mask)])
                 {
-                    return pos;
+                    if (MatchesAt(haystack, origin + bit, needle))
+                    {
+                        return origin + bit;
+                    }
                 }
             }
-            else if (MatchesAny(haystack, pos))
-            {
-                return pos;
-            }
-
-            bits &= bits - 1;
         }
 
         return -1;
     }
 
-    internal int IndexOfAnyScalar(ReadOnlySpan<byte> haystack, int start)
+    private int IndexOfAnyScalar(ReadOnlySpan<byte> haystack)
     {
-        if (_empty)
+        for (var i = 0; i <= haystack.Length - _minLength; i++)
         {
+            if (!_starts[haystack[i]])
+            {
+                continue;
+            }
+
+            foreach (var needle in _needles)
+            {
+                if (MatchesAt(haystack, i, needle))
+                {
+                    return i;
+                }
+            }
+        }
+
+        return -1;
+    }
+
+    /// <summary>
+    /// Needles that share a fingerprint share a bucket, so a hit on it confirms one bucket. Sorting puts
+    /// them next to each other.
+    /// </summary>
+    private byte[][][] BuildBuckets()
+    {
+        var order = (byte[][])_needles.Clone();
+        Array.Sort(order, (left, right) =>
+        {
+            for (var i = 0; i < _fingerprint; i++)
+            {
+                var compared = (left[i] | FoldBit(left[i])).CompareTo(right[i] | FoldBit(right[i]));
+                if (compared != 0)
+                {
+                    return compared;
+                }
+            }
+
             return 0;
-        }
+        });
 
-        if (_needles.Length == 0 || start > haystack.Length - _minLength)
+        var buckets = new byte[Math.Min(Buckets, order.Length)][][];
+        Span<byte> low = stackalloc byte[16 * 3];
+        Span<byte> high = stackalloc byte[16 * 3];
+        low.Clear();
+        high.Clear();
+        for (var bucket = 0; bucket < buckets.Length; bucket++)
         {
-            return -1;
-        }
-
-        if (start < 0)
-        {
-            start = 0;
-        }
-
-        if (_one != null)
-        {
-            return IndexOfOne(haystack, start);
-        }
-
-        var last = haystack.Length - _minLength;
-        for (var i = start; i <= last; i++)
-        {
-            if (MatchesAny(haystack, i))
+            var from = bucket * order.Length / buckets.Length;
+            var to = (bucket + 1) * order.Length / buckets.Length;
+            buckets[bucket] = order[from..to];
+            foreach (var needle in buckets[bucket])
             {
-                return i;
+                for (var i = 0; i < _fingerprint; i++)
+                {
+                    var value = needle[i];
+                    low[(16 * i) + (value & 0x0F)] |= (byte)(1 << bucket);
+                    high[(16 * i) + (value >> 4)] |= (byte)(1 << bucket);
+                    high[(16 * i) + ((value ^ FoldBit(value)) >> 4)] |= (byte)(1 << bucket);
+                }
             }
         }
 
-        return -1;
+        for (var i = 0; i < _fingerprint; i++)
+        {
+            _low[i] = Vector128.Create<byte>(low.Slice(16 * i, 16));
+            _high[i] = Vector128.Create<byte>(high.Slice(16 * i, 16));
+        }
+
+        return buckets;
     }
 
-    private int IndexOfOne(ReadOnlySpan<byte> haystack, int start)
-    {
-        var needle = _one!;
-        var len = needle.Length;
-        var last = haystack.Length - len;
-        for (var i = start; i <= last; i++)
-        {
-            if (!Probe(haystack[i + _filterAt], _filter, _filterAlt, _filterFold))
-            {
-                continue;
-            }
-
-            if (_filterAt != 0 && !Probe(haystack[i], _first, _firstAlt, _firstFold))
-            {
-                continue;
-            }
-
-            if (_filterAt != len - 1 && !Probe(haystack[i + len - 1], _last, _lastAlt, _lastFold))
-            {
-                continue;
-            }
-
-            if (_useRare && _filterAt != _rareAt && !Probe(haystack[i + _rareAt], _rare, _rareAlt, _rareFold))
-            {
-                continue;
-            }
-
-            if (_covered || MatchesAt(haystack, i, needle))
-            {
-                return i;
-            }
-        }
-
-        return -1;
-    }
+    /// <summary>The bit that separates the two cases of a letter, or 0 when <paramref name="value"/> does not fold.</summary>
+    private byte FoldBit(byte value) => _ignoreCase && char.IsAsciiLetter((char)value) ? (byte)0x20 : (byte)0;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private bool Probe(byte value, byte expected, byte alt, bool fold) =>
-        value == expected || (_ignoreCase && fold && value == alt);
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private bool MatchesAny(ReadOnlySpan<byte> haystack, int pos)
+    private bool MatchesAt(ReadOnlySpan<byte> haystack, int at, byte[] needle)
     {
-        var b = haystack[pos];
-        var begin = _offs[b];
-        var end = _offs[b + 1];
-        for (var k = begin; k < end; k++)
-        {
-            if (MatchesAt(haystack, pos, _needles[_ids[k]]))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private bool MatchesAt(ReadOnlySpan<byte> haystack, int pos, byte[] needle)
-    {
-        var len = needle.Length;
-        if ((uint)pos + (uint)len > (uint)haystack.Length)
+        if ((uint)at + (uint)needle.Length > (uint)haystack.Length)
         {
             return false;
         }
 
         if (!_ignoreCase)
         {
-            return haystack.Slice(pos, len).SequenceEqual(needle);
+            return haystack.Slice(at, needle.Length).SequenceEqual(needle);
         }
 
-        for (var j = 0; j < len; j++)
+        for (var i = 0; i < needle.Length; i++)
         {
-            if (!AsciiEqual(haystack[pos + j], needle[j]))
+            if (!AsciiEqual(haystack[at + i], needle[i]))
             {
                 return false;
             }
@@ -1120,44 +420,18 @@ internal sealed partial class SimdLiteralScanner
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal static bool AsciiEqual(byte left, byte right)
+    internal static bool AsciiEqual(byte left, byte right) =>
+        left == right || ((left ^ right) == 0x20 && char.IsAsciiLetter((char)left));
+
+    private int PickRare(byte[] needle, int except)
     {
-        if (left == right)
+        var best = -1;
+        var bestRank = int.MaxValue;
+        for (var i = 0; i < needle.Length; i++)
         {
-            return true;
-        }
-
-        if (left is >= (byte)'A' and <= (byte)'Z')
-        {
-            left += 32;
-        }
-
-        if (right is >= (byte)'A' and <= (byte)'Z')
-        {
-            right += 32;
-        }
-
-        return left == right;
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool IsAsciiLetter(byte value) =>
-        value is >= (byte)'A' and <= (byte)'Z' or >= (byte)'a' and <= (byte)'z';
-
-    /// <summary>Lowest-frequency interior byte. Common ASCII letters confirm far more often than a rare byte.</summary>
-    private static int PickRare(byte[] needle)
-    {
-        if (needle.Length < 3)
-        {
-            return 0;
-        }
-
-        var best = 1;
-        var bestRank = Rank(needle[1]);
-        for (var i = 2; i < needle.Length - 1; i++)
-        {
-            var rank = Rank(needle[i]);
-            if (rank < bestRank)
+            // A second copy of the first byte rejects less than another byte does.
+            var rank = Rank(needle[i]) + (except >= 0 && needle[i] == needle[except] ? 20 : 0);
+            if (i != except && rank < bestRank)
             {
                 bestRank = rank;
                 best = i;
@@ -1167,36 +441,21 @@ internal sealed partial class SimdLiteralScanner
         return best;
     }
 
-    private static int Rank(byte value)
+    private int Rank(byte value)
     {
-        if (value is >= (byte)'A' and <= (byte)'Z')
-        {
-            value += 32;
-        }
-
         // Rough English / source frequency. Lower is rarer and a better filter.
-        return value switch
+        var upper = value is >= (byte)'A' and <= (byte)'Z';
+        var rank = (char)(upper ? value | 0x20 : value) switch
         {
-            (byte)'e' or (byte)'t' or (byte)'a' or (byte)'o' or (byte)'i' or (byte)'n' or (byte)'s' or (byte)' ' => 40,
-            (byte)'r' or (byte)'h' or (byte)'l' or (byte)'d' or (byte)'c' or (byte)'u' or (byte)'m' => 30,
-            (byte)'_' or (byte)'.' or (byte)'/' or (byte)'\\' or (byte)'(' or (byte)')' or (byte)'"' or (byte)'\'' => 24,
-            (byte)'b' or (byte)'f' or (byte)'g' or (byte)'k' or (byte)'p' or (byte)'v' or (byte)'w' or (byte)'y' => 16,
-            >= (byte)'0' and <= (byte)'9' => 18,
-            (byte)'j' or (byte)'q' or (byte)'x' or (byte)'z' => 3,
+            'e' or 't' or 'a' or 'o' or 'i' or 'n' or 's' or ' ' => 40,
+            'r' or 'h' or 'l' or 'd' or 'c' or 'u' or 'm' => 30,
+            '_' or '.' or '/' or '\\' or '(' or ')' or '"' or '\'' => 24,
+            'b' or 'f' or 'g' or 'k' or 'p' or 'v' or 'w' or 'y' => 16,
+            >= '0' and <= '9' => 18,
+            'j' or 'q' or 'x' or 'z' => 3,
             _ => value < 32 ? 1 : 4,
         };
-    }
-
-    private static void AddStart(List<int>[] lists, byte value, int needle)
-    {
-        var list = lists[value];
-        if (list == null)
-        {
-            list = new List<int>(1);
-            lists[value] = list;
-        }
-
-        list.Add(needle);
+        return upper && !_ignoreCase ? (rank / 4) + 2 : rank;
     }
 }
 

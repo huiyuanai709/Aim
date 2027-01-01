@@ -1,3 +1,5 @@
+using Ngrep.Search;
+
 namespace Ngrep.Ignore;
 
 internal readonly record struct WalkedFile(string FullPath, string RelativePath);
@@ -186,28 +188,6 @@ internal static class TreeWalker
         }
     }
 
-    /// <summary>
-    /// Depth of <paramref name="walkRelative"/> from the start path. <c>""</c> is 0, <c>a</c> is 1, <c>a/b</c> is 2.
-    /// </summary>
-    internal static int DepthOf(string walkRelative)
-    {
-        if (walkRelative.Length == 0)
-        {
-            return 0;
-        }
-
-        var depth = 1;
-        for (var i = 0; i < walkRelative.Length; i++)
-        {
-            if (walkRelative[i] == '/')
-            {
-                depth++;
-            }
-        }
-
-        return depth;
-    }
-
     public static IEnumerable<WalkedFile> Enumerate(
         string walkRoot,
         WalkStats stats,
@@ -316,7 +296,8 @@ internal static class TreeWalker
         return stack;
     }
 
-    public static void Collect(WalkDir dir, WalkOptions options, WalkStats stats, List<WalkedFile> files, List<WalkDir> children, CancellationToken cancellation = default, bool ordered = true)
+    /// <param name="filter">Files it rejects are left out before their path strings are made.</param>
+    public static void Collect(WalkDir dir, WalkOptions options, WalkStats stats, List<WalkedFile> files, List<WalkDir> children, CancellationToken cancellation = default, bool ordered = true, PathFilter? filter = null)
     {
         cancellation.ThrowIfCancellationRequested();
         files.Clear();
@@ -361,6 +342,9 @@ internal static class TreeWalker
             chain = new DirChain(SymlinkPath.Canonicalize(dir.Full));
         }
 
+        // Most names in a filtered or ignored tree are dropped, so a path is a string only when it is kept.
+        var walkPath = new PathBuffer(dir.WalkRelative);
+        var scopePath = dir.WalkRelative == dir.ScopeRelative ? null : new PathBuffer(dir.ScopeRelative);
         foreach (var entry in entries)
         {
             var name = entry.Name;
@@ -401,8 +385,8 @@ internal static class TreeWalker
             }
 
             var isDir = kind == DirentKind.Directory;
-            var childWalk = JoinRelative(dir.WalkRelative, name);
-            var scopeRelative = dir.WalkRelative == dir.ScopeRelative ? childWalk : JoinRelative(dir.ScopeRelative, name);
+            var childWalk = walkPath.With(name);
+            var scopeRelative = scopePath == null ? childWalk : scopePath.With(name);
             if (ignores.IsIgnored(scopeRelative, isDir, checkParents: false))
             {
                 if (!isDir)
@@ -413,10 +397,9 @@ internal static class TreeWalker
                 continue;
             }
 
-            var full = Path.Join(dir.Full, name);
             if (isDir)
             {
-                var childDepth = DepthOf(childWalk);
+                var childDepth = dir.Depth + 1;
                 if (options.MaxDepth is int childLimit && childDepth >= childLimit)
                 {
                     continue;
@@ -434,11 +417,12 @@ internal static class TreeWalker
                     next = chain.Descend(canonical);
                 }
 
+                var walkRelative = childWalk.ToString();
                 children.Add(new WalkDir
                 {
-                    Full = full,
-                    WalkRelative = childWalk,
-                    ScopeRelative = scopeRelative,
+                    Full = Path.Join(dir.Full, name),
+                    WalkRelative = walkRelative,
+                    ScopeRelative = scopePath == null ? walkRelative : scopeRelative.ToString(),
                     Ignores = ignores,
                     Depth = childDepth,
                     Chain = next,
@@ -446,7 +430,10 @@ internal static class TreeWalker
                 continue;
             }
 
-            files.Add(new WalkedFile(full, childWalk));
+            if (filter == null || filter.Accepts(childWalk))
+            {
+                files.Add(new WalkedFile(Path.Join(dir.Full, name), childWalk.ToString()));
+            }
         }
     }
 
@@ -669,6 +656,36 @@ internal static class TreeWalker
     {
         var rel = Path.GetRelativePath(scopeRoot, walkRoot).Replace('\\', '/');
         return rel == "." ? "" : rel;
+    }
+
+    /// <summary>A directory's relative path with room for the name of an entry.</summary>
+    private sealed class PathBuffer
+    {
+        private readonly int _prefix;
+        private char[] _chars;
+
+        public PathBuffer(string directory)
+        {
+            _prefix = directory.Length == 0 ? 0 : directory.Length + 1;
+            _chars = new char[_prefix + 64];
+            directory.CopyTo(_chars);
+            if (_prefix > 0)
+            {
+                _chars[_prefix - 1] = '/';
+            }
+        }
+
+        /// <summary>Valid until the next call.</summary>
+        public ReadOnlySpan<char> With(string name)
+        {
+            if (_chars.Length < _prefix + name.Length)
+            {
+                Array.Resize(ref _chars, _prefix + name.Length);
+            }
+
+            name.CopyTo(_chars.AsSpan(_prefix));
+            return _chars.AsSpan(0, _prefix + name.Length);
+        }
     }
 
     private struct ListSink : IDirentSink

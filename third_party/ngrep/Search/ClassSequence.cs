@@ -3,173 +3,166 @@ using Ngrep.Text;
 namespace Ngrep.Search;
 
 /// <summary>
-/// Two or more disjoint ASCII class runs, optionally wrapped in <c>\b</c>.
-/// The classes do not overlap, so each run ends at the first byte that is not in it
-/// and the match does not backtrack. A leading uppercase class is found with a SIMD
-/// range scan; the rest of the shape is checked from that byte.
+/// Two or more disjoint ASCII class runs, optionally wrapped in <c>\b</c>. The classes do not overlap, so
+/// each run ends at the first byte that is not in it and the match does not backtrack. The scan looks for
+/// a single byte of the shape when one is rarer than the first class, such as the <c>-</c> of
+/// <c>\d{4}-\d{2}</c>, and measures the runs before it backwards. A failed first run is skipped whole.
 /// </summary>
 internal sealed class ClassSequenceProgram : ByteProgram
 {
-    private readonly Run[] _runs;
+    public const int MaxRuns = 32;
+
+    private readonly uint[] _members = new uint[256];
+    private readonly int[] _mins;
+    private readonly int[] _maxes;
     private readonly bool _leadWord;
     private readonly bool _trailWord;
     private readonly ClassFinder _first;
-
-    private readonly struct Run
-    {
-        public Run(ulong m0, ulong m1, ulong m2, ulong m3, int min, int max)
-        {
-            M0 = m0;
-            M1 = m1;
-            M2 = m2;
-            M3 = m3;
-            Min = min;
-            Max = max;
-        }
-
-        public ulong M0 { get; }
-
-        public ulong M1 { get; }
-
-        public ulong M2 { get; }
-
-        public ulong M3 { get; }
-
-        public int Min { get; }
-
-        public int Max { get; }
-    }
+    private readonly int _pivot = -1;
+    private readonly byte _pivotByte;
 
     public ClassSequenceProgram(ulong[] masks, int[] mins, int[] maxes, bool leadWord, bool trailWord)
     {
-        _runs = new Run[mins.Length];
-        for (var i = 0; i < mins.Length; i++)
-        {
-            var o = i * 4;
-            _runs[i] = new Run(masks[o], masks[o + 1], masks[o + 2], masks[o + 3], mins[i], maxes[i]);
-        }
-
+        _mins = mins;
+        _maxes = Array.ConvertAll(maxes, static max => max < 0 ? int.MaxValue : max);
         _leadWord = leadWord;
         _trailWord = trailWord;
-        _first = ClassFinder.Create(_runs[0].M0, _runs[0].M1, _runs[0].M2, _runs[0].M3);
+        _first = ClassFinder.Create(masks[0], masks[1], masks[2], masks[3]);
+        var rarest = ByteFrequency.PerMille(masks[0], masks[1]);
+        for (var run = 0; run < mins.Length; run++)
+        {
+            var bytes = 0;
+            byte last = 0;
+            for (var value = 0; value < 256; value++)
+            {
+                if ((masks[(run * 4) + (value >> 6)] >> (value & 63) & 1) != 0)
+                {
+                    _members[value] |= 1U << run;
+                    bytes++;
+                    last = (byte)value;
+                }
+            }
+
+            if (bytes == 1 && mins[run] == 1 && maxes[run] == 1 && ByteFrequency.PerMille(last) <= rarest)
+            {
+                rarest = ByteFrequency.PerMille(last);
+                _pivot = run;
+                _pivotByte = last;
+            }
+        }
     }
 
     public override bool AsciiOnly => true;
 
     public override void Collect(ReadOnlySpan<byte> text, bool allowNewline, bool stopAtFirst, List<ByteMatch> hits)
     {
-        var i = 0;
-        while (i < text.Length)
+        var from = 0;
+        while (TryFind(text, from, out var start, out var end))
         {
-            var at = _first.Next(text, i);
-            if (at >= text.Length)
-            {
-                return;
-            }
-
-            if (!MatchAt(text, at, out var end))
-            {
-                i = at + 1;
-                continue;
-            }
-
-            AddHit(text, allowNewline, stopAtFirst, hits, at, end - at);
+            AddHit(text, allowNewline, stopAtFirst, hits, start, end - start);
             if (stopAtFirst && hits.Count > 0)
             {
                 return;
             }
 
-            i = end > at ? end : at + 1;
+            from = end;
         }
     }
 
-    public int CountLines(ReadOnlySpan<byte> text, bool allowNewline, int limit)
+    /// <summary>Start of the first match at or after <paramref name="from"/>, or the text length.</summary>
+    public int NextMatch(ReadOnlySpan<byte> text, int from) => TryFind(text, from, out var start, out _) ? start : text.Length;
+
+    private bool TryFind(ReadOnlySpan<byte> text, int from, out int start, out int end) =>
+        _pivot < 0 ? TryFindFirst(text, from, out start, out end) : TryFindPivot(text, from, out start, out end);
+
+    private bool TryFindPivot(ReadOnlySpan<byte> text, int from, out int start, out int end)
     {
-        _ = allowNewline;
-        if (limit <= 0 || text.Length == 0)
+        for (var scan = from; ; scan++)
         {
-            return 0;
+            var gap = text[scan..].IndexOf(_pivotByte);
+            if (gap < 0)
+            {
+                start = end = 0;
+                return false;
+            }
+
+            scan += gap;
+            if (TryStartBefore(text, from, scan, out start) && TryMatch(text, start, out end))
+            {
+                return true;
+            }
         }
-
-        var lines = 0;
-        var i = 0;
-        while (i < text.Length && lines < limit)
-        {
-            var at = _first.Next(text, i);
-            if (at >= text.Length)
-            {
-                return lines;
-            }
-
-            if (!MatchAt(text, at, out _))
-            {
-                i = at + 1;
-                continue;
-            }
-
-            lines++;
-            var newline = text[at..].IndexOf((byte)'\n');
-            if (newline < 0)
-            {
-                return lines;
-            }
-
-            i = at + newline + 1;
-        }
-
-        return lines;
     }
 
-    public bool TryWriteRaw(ReadOnlySpan<byte> text, bool allowNewline, RawSink raw, int limit)
+    /// <summary>Leftmost start of the runs that come before the pivot at <paramref name="pivot"/>.</summary>
+    private bool TryStartBefore(ReadOnlySpan<byte> text, int from, int pivot, out int start)
     {
-        _ = allowNewline;
-        if (limit <= 0 || text.Length == 0)
+        start = pivot;
+        for (var run = _pivot - 1; run >= 0; run--)
         {
-            return true;
-        }
-
-        var i = 0;
-        var line = 1;
-        var lineStart = 0;
-        var scanned = 0;
-        while (i < text.Length && raw.Rows.Count < limit)
-        {
-            var at = _first.Next(text, i);
-            if (at >= text.Length)
+            var end = start;
+            while (start > from && end - start < _maxes[run] && IsMember(text[start - 1], run))
             {
-                return true;
+                start--;
             }
 
-            Advance(text, ref line, ref lineStart, ref scanned, at);
-            if (!MatchAt(text, at, out _))
+            if (end - start < _mins[run])
             {
-                i = at + 1;
-                continue;
+                return false;
             }
 
-            var newline = text[lineStart..].IndexOf((byte)'\n');
-            var end = newline < 0 ? text.Length : lineStart + newline;
-            var textEnd = end;
-            if (textEnd > lineStart && text[textEnd - 1] == (byte)'\r')
+            if (run == 0)
             {
-                textEnd--;
+                return TryBoundary(text, ref start, end - _mins[0]);
             }
-
-            raw.Add(text[lineStart..textEnd], line, at - lineStart + 1, lineStart);
-            if (newline < 0)
-            {
-                return true;
-            }
-
-            lineStart = end + 1;
-            line++;
-            i = lineStart;
         }
 
         return true;
     }
 
-    private bool MatchAt(ReadOnlySpan<byte> text, int start, out int end)
+    private bool TryFindFirst(ReadOnlySpan<byte> text, int from, out int start, out int end)
+    {
+        while (true)
+        {
+            start = _first.Next(text, from);
+            if (start >= text.Length)
+            {
+                end = 0;
+                return false;
+            }
+
+            var runEnd = start + 1;
+            while (runEnd < text.Length && IsMember(text[runEnd], 0))
+            {
+                runEnd++;
+            }
+
+            // Every start in this run has the same bytes after it, so one of them stands for all.
+            start = runEnd - Math.Min(runEnd - start, _maxes[0]);
+            if (runEnd - start >= _mins[0] && TryBoundary(text, ref start, runEnd - _mins[0]) && TryMatch(text, start, out end))
+            {
+                return true;
+            }
+
+            from = runEnd;
+        }
+    }
+
+    /// <summary>Moves <paramref name="start"/> to the first word boundary up to <paramref name="last"/> when the shape begins with <c>\b</c>.</summary>
+    private bool TryBoundary(ReadOnlySpan<byte> text, ref int start, int last)
+    {
+        while (_leadWord && !IsBoundary(text, start))
+        {
+            if (++start > last)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private bool TryMatch(ReadOnlySpan<byte> text, int start, out int end)
     {
         end = start;
         if (_leadWord && !IsBoundary(text, start))
@@ -177,36 +170,24 @@ internal sealed class ClassSequenceProgram : ByteProgram
             return false;
         }
 
-        var i = start;
-        foreach (var run in _runs)
+        for (var run = 0; run < _mins.Length; run++)
         {
-            var count = 0;
-            var cap = run.Max < 0 ? int.MaxValue : run.Max;
-            while (count < cap && i < text.Length && ByteAutomaton.MaskHas(run.M0, run.M1, run.M2, run.M3, text[i]))
+            var runStart = end;
+            while (end < text.Length && end - runStart < _maxes[run] && IsMember(text[end], run))
             {
-                i++;
-                count++;
+                end++;
             }
 
-            if (count < run.Min)
+            if (end - runStart < _mins[run])
             {
                 return false;
             }
         }
 
-        if (_trailWord && !IsBoundary(text, i))
-        {
-            return false;
-        }
-
-        if (i == start)
-        {
-            return false;
-        }
-
-        end = i;
-        return true;
+        return !_trailWord || IsBoundary(text, end);
     }
+
+    private bool IsMember(byte value, int run) => (_members[value] >> run & 1) != 0;
 
     private static bool IsBoundary(ReadOnlySpan<byte> text, int index)
     {
@@ -215,40 +196,5 @@ internal sealed class ClassSequenceProgram : ByteProgram
         return left != right;
     }
 
-    private static bool IsWord(byte value) =>
-        value == (byte)'_'
-        || value is >= (byte)'0' and <= (byte)'9'
-        || value is >= (byte)'A' and <= (byte)'Z'
-        || value is >= (byte)'a' and <= (byte)'z';
-
-    /// <summary>
-    /// Moves the line cursor forward. <paramref name="scanned"/> is the first byte not yet
-    /// searched for a newline, so a long line with many candidates is not reread.
-    /// </summary>
-    private static void Advance(ReadOnlySpan<byte> text, ref int line, ref int lineStart, ref int scanned, int index)
-    {
-        if (scanned < lineStart)
-        {
-            scanned = lineStart;
-        }
-
-        if (index < scanned)
-        {
-            return;
-        }
-
-        while (true)
-        {
-            var gap = text[scanned..index].IndexOf((byte)'\n');
-            if (gap < 0)
-            {
-                scanned = index;
-                return;
-            }
-
-            lineStart = scanned + gap + 1;
-            scanned = lineStart;
-            line++;
-        }
-    }
+    private static bool IsWord(byte value) => value == (byte)'_' || char.IsAsciiLetterOrDigit((char)value);
 }

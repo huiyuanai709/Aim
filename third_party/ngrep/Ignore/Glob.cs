@@ -14,6 +14,7 @@ internal sealed class Glob
     private readonly string _literal;
     private readonly StringComparison _comparison;
     private readonly bool _ignoreCase;
+    private readonly bool _nameOnly;
 
     private Glob(Atom[] atoms, Shape shape, string literal, bool ignoreCase)
     {
@@ -22,6 +23,46 @@ internal sealed class Glob
         _literal = literal;
         _ignoreCase = ignoreCase;
         _comparison = ignoreCase ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        _nameOnly = IsNameOnly(atoms, ignoreCase);
+    }
+
+    /// <summary>The whole last segment this glob accepts, or null when it is not one fixed name.</summary>
+    public string? ExactName => _shape == Shape.ExactSegment ? _literal : null;
+
+    /// <summary>
+    /// <c>.cs</c> for <c>*.cs</c>. Null when the suffix has no dot or more than one, so a name matches
+    /// exactly when the text from its last dot equals this value.
+    /// </summary>
+    public string? Extension =>
+        _shape == Shape.SuffixSegment && _literal.Length > 0 && _literal.LastIndexOf('.') == 0 ? _literal : null;
+
+    /// <summary>
+    /// A leading "any directories" followed by atoms that cannot consume a slash. Only the last
+    /// segment of the path can decide such a glob. <c>[!a]</c> does accept a slash, so it does not qualify.
+    /// </summary>
+    private static bool IsNameOnly(Atom[] atoms, bool ignoreCase)
+    {
+        if (atoms.Length < 2 || atoms[0].Kind != AtomKind.AnyDirs)
+        {
+            return false;
+        }
+
+        foreach (var atom in atoms.AsSpan(1))
+        {
+            var local = atom.Kind switch
+            {
+                AtomKind.Star or AtomKind.Any => true,
+                AtomKind.Literal => !atom.Text.Contains('/'),
+                AtomKind.Class => !atom.Class!.Contains('/', ignoreCase),
+                _ => false,
+            };
+            if (!local)
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     public static Glob? TryCreate(string pattern, bool anchored) => TryCreate(pattern, anchored, ignoreCase: false);
@@ -61,6 +102,12 @@ internal sealed class Glob
                 return true;
         }
 
+        if (_nameOnly)
+        {
+            matched = MatchName(text[(text.LastIndexOf('/') + 1)..]);
+            return true;
+        }
+
         var steps = 0;
         matched = Match(text, 0, 0, ref steps);
         return steps <= StepLimit;
@@ -92,6 +139,64 @@ internal sealed class Glob
         var slash = text.LastIndexOf('/');
         var segment = slash < 0 ? text : text[(slash + 1)..];
         return segment.IndexOf(literal, comparison) >= 0;
+    }
+
+    /// <summary>
+    /// Only the most recent star has to be retried: an earlier star that took more text could only
+    /// reach states the later star already covers. The cost is bounded by name length times atoms.
+    /// </summary>
+    private bool MatchName(ReadOnlySpan<char> name)
+    {
+        var ti = 0;
+        var ai = 1;
+        var starAtom = -1;
+        var starText = 0;
+        while (true)
+        {
+            if (ai == _atoms.Length)
+            {
+                if (ti == name.Length)
+                {
+                    return true;
+                }
+            }
+            else
+            {
+                var atom = _atoms[ai];
+                if (atom.Kind == AtomKind.Star)
+                {
+                    starAtom = ai++;
+                    starText = ti;
+                    if (ai == _atoms.Length)
+                    {
+                        return true;
+                    }
+
+                    continue;
+                }
+
+                var taken = atom.Kind switch
+                {
+                    AtomKind.Literal => name[ti..].StartsWith(atom.Text, _comparison) ? atom.Text.Length : 0,
+                    AtomKind.Any => ti < name.Length ? 1 : 0,
+                    _ => ti < name.Length && atom.Class!.Contains(name[ti], _ignoreCase) ? 1 : 0,
+                };
+                if (taken > 0)
+                {
+                    ti += taken;
+                    ai++;
+                    continue;
+                }
+            }
+
+            if (starAtom < 0 || starText >= name.Length)
+            {
+                return false;
+            }
+
+            ti = ++starText;
+            ai = starAtom + 1;
+        }
     }
 
     private bool Match(ReadOnlySpan<char> text, int ti, int ai, ref int steps)
